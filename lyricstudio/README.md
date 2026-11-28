@@ -41,11 +41,32 @@ Loading a song that's already in Music opens its lyrics (`<song>.lyrics.json`) f
 editing, and Add to macOS picks its category and keeps its file, saving just the
 lyrics next to it.
 
+## Clean Up with Claude
+
+Whisper hears *when* words are sung better than *what* they are, and it often
+breaks lines in the wrong place: the last word of one sentence starts the next
+line. **✨ Clean Up** asks Claude (Sonnet 5.5) to fix that. It puts each sung
+phrase on its own line, fixes misheard words and spelling, and keeps the
+timing: every line takes its times from Whisper's own word timings (saved by
+Auto-Sync), so moving a word to another line moves its time with it.
+
+Type a note to say what else to fix ("the singer says Farex, not Phyrex",
+"split the chorus into shorter lines"); without one it cleans up in general.
+**Undo** puts the lyrics back. Check them in Preview, then save or add them as
+usual. A song costs a few cents of Claude usage.
+
+It needs a Claude API key from the Claude Console. Set Key… keeps it in
+`%USERPROFILE%\.lyricsync\claude_key.txt`. `ANTHROPIC_API_KEY` works too, and so
+does the key you gave macOS in Roblox (System Settings > Ask). The key is only
+ever sent to Anthropic. From the command line it's the same module:
+`lyricsync.cleanup.clean_up(document, note=…)`.
+
 ## Keys and the Roblox cookie
 
 Keep them out of this folder (it's in a public repo):
 
 * Groq API key: `%USERPROFILE%\.lyricsync\groq_key.txt` (or `GROQ_API_KEY`)
+* Claude API key, for Clean Up: `%USERPROFILE%\.lyricsync\claude_key.txt` (or `ANTHROPIC_API_KEY`)
 * `.ROBLOSECURITY` cookie, for downloading gated audio:
   `%USERPROFILE%\.lyricsync\roblosecurity.txt`. It's only ever sent to roblox.com.
 

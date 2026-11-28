@@ -51,6 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--cert-template", help="custom certification text, {written_by} / {synced_by}")
     sync.add_argument("--no-certification", action="store_true", help="omit the CERTIFICATION entry")
     sync.add_argument("-o", "--out", help="write a single file to this exact path instead of songs/")
+    sync.add_argument("--words", dest="words_out", metavar="PATH",
+                      help="also save Whisper's timed words here (Lyric Studio's Clean Up uses them)")
     sync.add_argument("--macos", metavar="CATEGORY",
                       help="also add the song and its lyrics to this category of macOS in Roblox Music "
                            "on this PC (lofi, or lofi/chill for one inside it)")
@@ -584,6 +586,13 @@ def cmd_sync(args) -> int:
         print("error: nothing was transcribed. Try --model large-v3, --separate always, or --no-vad.",
               file=sys.stderr)
         return 3
+    if args.words_out:
+        try:
+            words_path = Path(args.words_out).expanduser()
+            words_path.parent.mkdir(parents=True, exist_ok=True)
+            words_path.write_text(json.dumps({"words": [w.to_dict() for w in words]}), encoding="utf-8")
+        except OSError as exc:
+            log(f"  ! couldn't save the words: {exc}")
 
     opts = LineOptions(
         max_chars=args.max_chars,

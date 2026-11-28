@@ -10,3 +10,6 @@ nvidia-cudnn-cu12>=9,<10; platform_system != "Darwin"
 # before transcription. Pulls in torch (~2.5 GB), so install it deliberately:
 #   python -m lyricsync setup --demucs
 # demucs>=4.0.1
+
+# Clean Up with Claude (Lyric Studio)
+anthropic>=2.0

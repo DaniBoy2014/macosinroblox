@@ -493,6 +493,7 @@ class LyricStudio(tk.Tk):
         self.cover_img = None
         self.cover_blob: bytes | None = None
         self.song_title = ""   # (Add to macOS starts from these)
+        self.words_path, self.words_audio = None, None  # (Auto-Sync's words, for Clean Up)
         self.song_artist = ""
         self.preview_win = None
         self._toasts: list[Toast] = []
@@ -550,6 +551,7 @@ class LyricStudio(tk.Tk):
         btn("Load Audio...", self.on_load_audio)
         btn("Fetch Published", self.on_fetch_published)
         btn("Auto-Sync (whisper)", self.on_autosync)
+        btn("✨ Clean Up", self.on_cleanup)
         btn("Publish", self.on_publish)
         btn("Test Fetch", self.on_test_fetch)
         btn("Remove Published", self.on_remove_published)
@@ -560,6 +562,12 @@ class LyricStudio(tk.Tk):
         self.sound_btn = btn("🔔", self.on_toggle_sound)
 
         self._build_main_area()
+
+    def on_cleanup(self):
+        if not any((e.get("Line") or "").strip() for e in self.doc.get("Lyrics") or []):
+            self.notify("No lyrics yet", "Auto-Sync or load lyrics first", error=True)
+            return
+        CleanUpWindow(self)
 
     def on_bulk_sync(self):
         BulkSyncWindow(self)
@@ -946,8 +954,9 @@ class LyricStudio(tk.Tk):
             name = (str(self.sound_id) if self.sound_id
                     else re.sub(r"[^\w\-]+", "-", self.audio_path.stem).strip("-") or "song")
             out = DOWNLOADS / f"{name}.sync.json"
+            words_out = DOWNLOADS / f"{name}.words.json"
             cmd = [sys.executable, "-m", "lyricsync", "sync", str(self.audio_path),
-                   "--user", self.username, "-o", str(out), "--format", "json"]
+                   "--user", self.username, "-o", str(out), "--format", "json", "--words", str(words_out)]
             if self.sound_id:
                 cmd += ["--id", str(self.sound_id)]
             self._log("running whisper... (this can take a while)")
@@ -965,6 +974,8 @@ class LyricStudio(tk.Tk):
                             "check the log for details.", error=True)
                 return
             self.doc = json.loads(out.read_text(encoding="utf-8"))
+            # (Clean Up uses Whisper's own word times while these lyrics are for this audio)
+            self.words_path, self.words_audio = (words_out if words_out.exists() else None), self.audio_path
             count = len(self.doc["Lyrics"])
             self.after(0, self._refresh_tree)
             self._log(f"synced {count} lines")
@@ -1364,6 +1375,132 @@ class AddToMacOSWindow(tk.Toplevel):
                        + " Music shows it within a few seconds.")
 
         app._bg(work)
+
+
+class CleanUpWindow(tk.Toplevel):
+    """Clean Up with Claude: fixes Whisper's line breaks and misheard words,
+    keeping its timing (see lyricsync/cleanup.py). Your note, if any, says
+    what else to fix."""
+
+    def __init__(self, app: LyricStudio):
+        super().__init__(app)
+        from lyricsync import cleanup
+
+        self.app = app
+        self.cleanup = cleanup
+        self.before = None
+        self.title("Clean Up with Claude")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(app)
+
+        tk.Label(self, text="Clean Up with Claude", bg=BG, fg=FG, font=("Segoe UI", 14, "bold"),
+                 anchor="w").pack(fill="x", padx=18, pady=(16, 2))
+        lines = sum(1 for e in app.doc.get("Lyrics") or [] if e.get("Line"))
+        tk.Label(self, text=(f"{cleanup.MODEL} puts each sung phrase on its own line and fixes misheard "
+                             f"words. The timing stays Whisper's. {lines} lines now."),
+                 bg=BG, fg=FG2, anchor="w", justify="left", wraplength=470).pack(fill="x", padx=18)
+
+        tk.Label(self, text="Anything else to fix? (optional)", bg=BG, fg=FG2,
+                 anchor="w").pack(fill="x", padx=18, pady=(12, 4))
+        self.note = tk.Text(self, height=4, width=60, bg=BG3, fg=FG, insertbackground=FG, relief="flat",
+                            wrap="word", font=("Segoe UI", 10))
+        self.note.pack(fill="x", padx=18)
+        tk.Label(self, text='like: "the singer says Farex, not Phyrex" or "split the chorus into shorter lines"',
+                 bg=BG, fg=FG2, font=("Segoe UI", 8), anchor="w").pack(fill="x", padx=18, pady=(2, 0))
+
+        key_row = tk.Frame(self, bg=BG)
+        key_row.pack(fill="x", padx=18, pady=(12, 0))
+        self.key_text = tk.StringVar()
+        tk.Label(key_row, textvariable=self.key_text, bg=BG, fg=FG2, anchor="w").pack(side="left")
+        tk.Button(key_row, text="Set Key…", command=self.on_set_key, bg=BG3, fg=FG, activebackground=HILIGHT,
+                  activeforeground=FG, relief="flat", padx=10, pady=2, cursor="hand2").pack(side="right")
+        self._show_key()
+
+        self.status = tk.StringVar(value="")
+        tk.Label(self, textvariable=self.status, bg=BG, fg=FG, anchor="w", justify="left",
+                 wraplength=470).pack(fill="x", padx=18, pady=(10, 0))
+
+        buttons = tk.Frame(self, bg=BG)
+        buttons.pack(fill="x", padx=18, pady=(10, 16))
+        self.go_btn = tk.Button(buttons, text="Clean Up", command=self.on_go, bg="#0a84ff", fg=FG,
+                                activebackground=HILIGHT, activeforeground=FG, relief="flat", padx=16, pady=4,
+                                cursor="hand2")
+        self.go_btn.pack(side="right", padx=(8, 0))
+        self.undo_btn = tk.Button(buttons, text="Undo", command=self.on_undo, bg=BG3, fg=FG,
+                                  activebackground=HILIGHT, activeforeground=FG, relief="flat", padx=16, pady=4,
+                                  cursor="hand2", state="disabled")
+        self.undo_btn.pack(side="right", padx=(8, 0))
+        tk.Button(buttons, text="Close", command=self.destroy, bg=BG3, fg=FG, activebackground=HILIGHT,
+                  activeforeground=FG, relief="flat", padx=16, pady=4, cursor="hand2").pack(side="right")
+        self.note.focus_set()
+
+    def _show_key(self):
+        key, where = self.cleanup.find_key()
+        self.key_text.set(f"Claude API key: from {where}" if key else "No Claude API key yet: press Set Key…")
+
+    def on_set_key(self):
+        from tkinter import simpledialog
+        key = simpledialog.askstring("Claude API key", "Paste your Claude API key (sk-ant-…).\n"
+                                     "It's kept in ~/.lyricsync/claude_key.txt and only sent to Anthropic.",
+                                     parent=self, show="*")
+        if not key:
+            return
+        try:
+            self.cleanup.save_key(key)
+        except Exception as exc:  # noqa: BLE001 - shown to the user
+            self.app.notify("Couldn't save the key", str(exc), error=True)
+            return
+        self._show_key()
+
+    def on_go(self):
+        app = self.app
+        note = self.note.get("1.0", "end").strip()
+        words_path = app.words_path if app.words_audio == app.audio_path else None
+        before = json.loads(json.dumps(app.doc))
+        self.go_btn.configure(state="disabled")
+        self.status.set("Cleaning up… (usually under a minute)")
+
+        def work():
+            try:
+                cleaned, notes = self.cleanup.clean_up(
+                    before, note=note, title=app.song_title or (app.audio_path.stem if app.audio_path else ""),
+                    artist=app.song_artist, words_path=words_path, log=app._log)
+            except Exception as exc:  # noqa: BLE001 - shown to the user
+                app._log(f"! clean up failed: {exc}")
+                message = str(exc)
+
+                def failed():
+                    if self.winfo_exists():
+                        self.status.set(f"Didn't work: {message}")
+                        self.go_btn.configure(state="normal")
+                app.after(0, failed)
+                return
+
+            def done():
+                app.doc = cleaned
+                app._refresh_tree()
+                old = sum(1 for e in before.get("Lyrics") or [] if self.cleanup._is_lyric(e))
+                new = sum(1 for e in cleaned.get("Lyrics") or [] if self.cleanup._is_lyric(e))
+                app._log(f"cleaned up: {old} -> {new} lines. {notes}")
+                app.notify("Lyrics cleaned up", f"{old} lines became {new}. {notes}")
+                if self.winfo_exists():
+                    self.before = before
+                    self.status.set(f"Done: {old} lines became {new}. {notes}")
+                    self.go_btn.configure(state="normal", text="Clean Up Again")
+                    self.undo_btn.configure(state="normal")
+            app.after(0, done)
+
+        app._bg(work)
+
+    def on_undo(self):
+        if self.before is None:
+            return
+        self.app.doc = self.before
+        self.app._refresh_tree()
+        self.before = None
+        self.undo_btn.configure(state="disabled")
+        self.status.set("Back to the lyrics from before Clean Up.")
 
 
 class PreviewWindow(tk.Toplevel):
