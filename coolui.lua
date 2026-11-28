@@ -4461,8 +4461,9 @@ end
 -- ---------- The music library on GitHub ----------
 -- The repo's music folder is a music tree like coolui_music: category folders
 -- with an info.json, songs and pictures. Every start (Load macOS) and every
--- Restart asks GitHub what's in it (one request) and downloads what's new or
--- changed into coolui_music. Songs you add yourself stay, and a file from
+-- Restart reads what's in it (music-index.json, which a GitHub Action keeps
+-- up to date) and downloads what's new or changed into coolui_music. Songs
+-- you add yourself stay, and a file from
 -- GitHub you delete stays deleted until it changes on GitHub (or Redownload).
 -- What came from GitHub is remembered in coolui_assets/music_library.json.
 local macMusicLibrary = {file = MACOS_FOLDER .. "/music_library.json", folder = "music", lastResult = nil}
@@ -4509,13 +4510,50 @@ do
 		return if ok and type(data) == "string" then #data else -1
 	end
 
+	-- A file's id the way git names it (sha1 of "blob <size>\0<data>"), so a
+	-- copy already here can be matched exactly; nil when the executor can't
+	-- hash, or for big files (songs), which go by size instead
+	local function gitSha(path, size)
+		local hash = type(crypt) == "table" and crypt.hash
+		if type(hash) ~= "function" or size < 0 or size > 4 * 1024 * 1024 then
+			return nil
+		end
+		local ok, digest = pcall(function()
+			local data = readfile(path)
+			return hash("blob " .. #data .. "\0" .. data, "sha1")
+		end)
+		return if ok and type(digest) == "string" and #digest == 40 then digest:lower() else nil
+	end
+
+	-- What's in the music tree. First music-index.json from raw.githubusercontent
+	-- (a GitHub Action writes it after every change, and raw files have no
+	-- hourly limit), else GitHub's API, which allows only 60 requests an hour
+	-- per internet address. Returns {sha, tree = {{path, sha, size}}, commit?}.
+	local function listMusic()
+		local okIndex, index = pcall(getJson, ("https://raw.githubusercontent.com/%s/%s/music-index.json?t=%d"):format(ASSET_REPO, ASSET_BRANCH, os.time()))
+		if okIndex and type(index) == "table" and type(index.version) == "string" and type(index.files) == "table" then
+			local tree = {}
+			for _, file in ipairs(index.files) do
+				if type(file) == "table" and type(file.path) == "string" and type(file.sha) == "string" then
+					table.insert(tree, {type = "blob", path = macMusicLibrary.folder .. "/" .. file.path, sha = file.sha, size = tonumber(file.size)})
+				end
+			end
+			return {sha = "index:" .. index.version, tree = tree, commit = if type(index.commit) == "string" and #index.commit == 40 then index.commit else nil}
+		end
+		local okApi, listing = pcall(getJson, ("https://api.github.com/repos/%s/git/trees/%s?recursive=1"):format(ASSET_REPO, ASSET_BRANCH))
+		if okApi then
+			return listing
+		end
+		error(tostring(listing) .. (if tostring(listing):find("403") then " (GitHub's hourly limit; it resets within an hour)" else ""), 0)
+	end
+
 	-- Downloads what's new on GitHub. `report(done, total, file)` says what
 	-- it's downloading; `everything` gets every file again (Redownload). Yields.
 	-- Returns {added = {paths}, updated = {paths}, failed = count}; errors if
 	-- GitHub can't be reached.
 	function macMusicLibrary.sync(report, everything)
 		local state = if everything then {files = {}} else readState()
-		local listing = getJson(("https://api.github.com/repos/%s/git/trees/%s?recursive=1"):format(ASSET_REPO, ASSET_BRANCH))
+		local listing = listMusic()
 		local result = {added = {}, updated = {}, failed = 0}
 		if not everything and listing.sha and state.version == listing.sha then
 			return result -- nothing has changed on GitHub since the last check
@@ -4529,9 +4567,16 @@ do
 				local checked, exists = pcall(isfile, localPath)
 				exists = checked and exists == true
 				local known = state.files[relative]
+				local same = false
 				if known == item.sha then
 					continue -- already here (or deleted here on purpose)
-				elseif not known and exists and fileSize(localPath) == item.size then
+				elseif not known and exists then
+					-- (put here some other way, like Lyric Studio: the same file, or an older one?)
+					local size = fileSize(localPath)
+					local sha = if size == item.size then gitSha(localPath, size) else nil
+					same = size == item.size and (sha == nil or sha == item.sha)
+				end
+				if same then
 					state.files[relative] = item.sha -- the same file was already here
 				else
 					table.insert(wanted, {path = item.path, relative = relative, localPath = localPath, sha = item.sha, size = item.size, new = not exists})
@@ -4542,8 +4587,12 @@ do
 			if report then
 				report(i - 1, #wanted, file.relative)
 			end
-			-- (the ?v= makes GitHub's cache fetch this exact version)
+			-- (from the commit the index describes when it says; otherwise the
+			-- ?v= makes GitHub's cache fetch this exact version)
 			local ok, data = pcall(function()
+				if listing.commit then
+					return game:HttpGet(("https://raw.githubusercontent.com/%s/%s/%s"):format(ASSET_REPO, listing.commit, urlPath(file.path)))
+				end
 				return game:HttpGet(("https://raw.githubusercontent.com/%s/%s/%s?v=%s"):format(ASSET_REPO, ASSET_BRANCH, urlPath(file.path), file.sha))
 			end)
 			if ok and type(data) == "string" and (type(file.size) ~= "number" or #data == file.size) then
@@ -4786,24 +4835,46 @@ do
 					end
 					local text = hidden.Value
 					for _, edit in ipairs(edits) do
-						text = replace(text, edit[1], edit[2], edit[3])
+						local count
+						text, count = replace(text, edit[1], edit[2], edit[3])
+						if count == 0 then
+							warn("[MASTERS] " .. name .. " has changed: couldn't find " .. edit[1])
+						end
 					end
 					hidden.Value = text
 				end
 				patchModule("Queue", {
 					{'"rbxassetid://" .. Id', "_G.MastersSoundUri(Id)"},
 					{'"rbxassetid://" .. SongId', "_G.MastersSoundUri(SongId)"},
-					-- (its quick stand-in details: the Mac's songs have their own)
+					-- (its quick stand-in details: the Mac's songs have their own, and
+					-- Roblox's get their real ones a moment later)
 					{'Title = "Track " .. tostring(SongId),', 'Title = (tonumber(SongId) or 0) < 0 and _G.MastersAudioMetadata({SongId})[1].Title or "Track " .. tostring(SongId),'},
 					{'Artist = "Masters Artist",', 'Artist = (tonumber(SongId) or 0) < 0 and (_G.MastersAudioMetadata({SongId})[1].Artist or "") or "Masters Artist",'},
 					{"Duration = 180", "Duration = (tonumber(SongId) or 0) < 0 and _G.MastersAudioMetadata({SongId})[1].Duration or 180"},
+					{"local function LoadMetadata(SongId)", "local function LoadMetadata(SongId)\n\ttask.spawn(_G.MastersFillMetadata, SongId, State, module)"},
 				})
 				patchModule("Main", {
 					{"ui%.Interface%f[^%w_]", "_G.MastersIface()", true},
 					{"Utilities.GetViewportRatio() > 1300", '(not rawget(_G, "MastersEmbedded") and Utilities.GetViewportRatio() > 1300)'},
 					{"GuiService.TopbarInset.Height", '(rawget(_G, "MastersEmbedded") and 0 or GuiService.TopbarInset.Height)'},
 					{"CornerRadius = UDim.new(0, 0)", 'CornerRadius = UDim.new(0, rawget(_G, "MastersEmbedded") and 14 or 0)'},
+					-- In the window: its 800x450 layout scaled up to fill it, and the
+					-- windowed gaps above Now Playing's panel, new playlists and Settings
+					{"TweenService:Create(_G.MastersIface(), smooth, {Size = UDim2.fromScale(1, 1)}):Play()", "TweenService:Create(_G.MastersIface(), smooth, {Size = _G.MastersEmbedSize()}):Play()"},
+					{"frame.Full.NowPlaying.Content.Panel.padding, smooth, {PaddingTop = UDim.new(0, InsetY)}", 'frame.Full.NowPlaying.Content.Panel.padding, smooth, {PaddingTop = UDim.new(0, rawget(_G, "MastersEmbedded") and 30 or InsetY)}'},
+					{"frame.Full.PlaylistCreation.padding, smooth, {PaddingTop = UDim.new(0, InsetY)}", 'frame.Full.PlaylistCreation.padding, smooth, {PaddingTop = UDim.new(0, rawget(_G, "MastersEmbedded") and 15 or InsetY)}'},
+					{"frame.Full.Settings.padding, smooth, {PaddingTop = UDim.new(0, InsetY)}", 'frame.Full.Settings.padding, smooth, {PaddingTop = UDim.new(0, rawget(_G, "MastersEmbedded") and 20 or InsetY)}'},
 				})
+				-- (but Share opens as Masters' small desktop popover by the pointer,
+				-- not stretched to 95% of the screen's height)
+				local mainSource = modules and modules:FindFirstChild("Main") and modules.Main:FindFirstChild("HiddenSource")
+				if mainSource then
+					local text, count = mainSource.Value:gsub('%(not rawget%(_G, "MastersEmbedded"%) and (Utilities%.GetViewportRatio%(%) > 1300)%)(%s*then%s*ShareSheet%.MainFrame%.scale%.Scale = 1)', "%1%2")
+					if count == 0 then
+						warn("[MASTERS] Main has changed: couldn't find the Share sheet's size")
+					end
+					mainSource.Value = text
+				end
 				-- (Masters' loader's own fix, until its package has it: a song that
 				-- ends with nothing after it and repeat off stops instead of replaying)
 				local queueSource = modules and modules:FindFirstChild("Queue") and modules.Queue:FindFirstChild("HiddenSource")
@@ -4865,6 +4936,61 @@ do
 					end
 					return out
 				end)
+				-- Masters' size in the window: its 800x450 layout, scaled up to fill
+				-- it (the bridge keeps `scale` up to date)
+				rawset(_G, "MastersEmbedSize", function()
+					local scale = macMasters.bridge().scale or 1
+					return UDim2.fromScale(1 / scale, 1 / scale)
+				end)
+				-- A Roblox song's real title, artist and length, for the song that's
+				-- playing (Masters' queue starts it with "Track <id>" / "Masters Artist")
+				rawset(_G, "MastersFillMetadata", function(id, state, queue)
+					local n = tonumber(id)
+					if not n or n <= 0 then
+						return
+					end
+					task.wait()
+					local ok, result = pcall(function()
+						return game:GetService("AssetService"):GetAudioMetadataAsync({n})
+					end)
+					local meta = ok and type(result) == "table" and result[1]
+					local current = state.CurrentMetadata
+					if type(meta) ~= "table" or type(current) ~= "table" or tostring(state.CurrentSongId) ~= tostring(id) or tostring(current.Id) ~= tostring(id) then
+						return
+					end
+					if type(meta.Title) == "string" and meta.Title ~= "" then
+						current.Title = meta.Title
+					end
+					if type(meta.Artist) == "string" and meta.Artist ~= "" then
+						current.Artist = meta.Artist
+					end
+					if type(meta.Duration) == "number" and meta.Duration > 0 then
+						current.Duration = meta.Duration
+					end
+					queue.QueueUpdated:Fire()
+				end)
+				-- Masters sets some parts up as they're added under its ScreenGui; in
+				-- the window they're added under Interface, so it hears both (once
+				-- each, and not again when Interface moves back)
+				rawset(_G, "MastersDescendantAdded", function(root, callback)
+					local seen = setmetatable({}, {__mode = "k"})
+					local iface = rawget(_G, "MastersInterface")
+					for _, holder in ipairs({root, iface}) do
+						for _, item in ipairs(holder:GetDescendants()) do
+							seen[item] = true
+						end
+					end
+					local function handle(item)
+						if not seen[item] then
+							seen[item] = true
+							callback(item)
+						end
+					end
+					if iface and iface ~= root then
+						iface.DescendantAdded:Connect(handle)
+					end
+					return root.DescendantAdded:Connect(handle)
+				end)
 
 				-- The modules are compiled from their HiddenSource, like Masters' loader
 				local registry = {}
@@ -4906,6 +5032,11 @@ do
 				logic = replace(logic, "AssetService:GetAudioMetadataAsync(", "_G.MastersAudioMetadata(")
 				logic = replace(logic, '"rbxassetid://" .. tostring(_G.CurrentSongId)', "_G.MastersSoundUri(_G.CurrentSongId)")
 				logic = replace(logic, "\nAudios.LoadAudios(AudiosLoaded)", '\nif not rawget(_G, "MastersPublicOff") then Audios.LoadAudios(AudiosLoaded) end')
+				logic = replace(logic, "ui.DescendantAdded:Connect(", "_G.MastersDescendantAdded(ui, ")
+				-- (For You and Explore wait for the catalogue before drawing; a
+				-- Discovery rebuilt meanwhile has removed their old rows)
+				logic = replace(logic, "local ItemLoaded = Container.Content:FindFirstChild(Data.Id)", 'if not Container:FindFirstChild("Content") then break end local ItemLoaded = Container.Content:FindFirstChild(Data.Id)')
+				logic = replace(logic, 'repeat task.wait(1) until Main.GetState() == "Full"', 'repeat task.wait(1) until Main.GetState() == "Full" if not Container:FindFirstChild("Content") then return end')
 				logic ..= "\n" .. macMasters.BLOCK
 				local run, compileError = loadstring(logic, "=MastersLogic")
 				if not run then
@@ -4980,6 +5111,95 @@ do
 				return not rawget(_G, "MastersPublicOff")
 			end
 			Bridge.publicOn = publicOn
+
+			-- The sidebar, mini player and Settings sit in see-through CanvasGroups,
+			-- which Roblox draws blurry at window size; here they're plain frames
+			-- (Masters only reaches them by name, and never fades them)
+			local function flatten(group)
+				if not (group and group:IsA("CanvasGroup")) then
+					return
+				end
+				local frame = Instance.new("Frame")
+				for _, property in ipairs({"AnchorPoint", "Position", "Size", "ZIndex", "BackgroundTransparency", "BackgroundColor3",
+					"BorderSizePixel", "Visible", "LayoutOrder", "Interactable", "Active", "SizeConstraint", "AutomaticSize", "Rotation"}) do
+					pcall(function()
+						frame[property] = group[property]
+					end)
+				end
+				frame.ClipsDescendants = true
+				frame.Name = group.Name
+				for _, child in ipairs(group:GetChildren()) do
+					child.Parent = frame
+				end
+				group.Name ..= "Canvas"
+				group.Visible = false
+				frame.Parent = group.Parent
+			end
+			local full = Interface.Frame.Full
+			flatten(full:FindFirstChild("Content"))
+			-- (the new frame is drawn after Now Playing, which shares its layer, so
+			-- Now Playing goes one up to stay on top of it)
+			local nowPlaying = full:FindFirstChild("NowPlaying")
+			if nowPlaying and full:FindFirstChild("Content") and nowPlaying.ZIndex <= full.Content.ZIndex then
+				nowPlaying.ZIndex = full.Content.ZIndex + 1
+			end
+			local settingsScroll = full:FindFirstChild("Settings") and full.Settings:FindFirstChild("Scroll")
+			for _, name in ipairs({"Playback", "Extras", "Socials"}) do
+				local section = settingsScroll and settingsScroll:FindFirstChild(name)
+				flatten(section and section:FindFirstChild("Container"))
+			end
+
+			-- A row's arrows also follow the window's size (Masters only checks
+			-- when the row scrolls or fills)
+			local CollectionService = game:GetService("CollectionService")
+			local function watchRow(row)
+				local content = row:FindFirstChild("Content")
+				local util = row:FindFirstChild("Util")
+				local nav = util and util:FindFirstChild("Navigation")
+				if not (content and nav and content:IsA("ScrollingFrame")) then
+					return
+				end
+				local function update()
+					local x = content.CanvasPosition.X
+					local furthest = content.AbsoluteCanvasSize.X - content.AbsoluteWindowSize.X
+					if nav:FindFirstChild("Left") then
+						nav.Left.Visible = x > 1
+					end
+					if nav:FindFirstChild("Right") then
+						nav.Right.Visible = furthest > 0 and x < furthest - 1
+					end
+				end
+				content:GetPropertyChangedSignal("AbsoluteWindowSize"):Connect(update)
+				content:GetPropertyChangedSignal("AbsoluteCanvasSize"):Connect(update)
+				task.defer(update)
+			end
+			for _, row in ipairs(CollectionService:GetTagged("MastersHorizontalContainer")) do
+				watchRow(row)
+			end
+			_G.MastersDescendantAdded(ui, function(item)
+				if item:HasTag("MastersHorizontalContainer") then
+					watchRow(item)
+				end
+			end)
+
+			-- Discovery gets rebuilt (new plays, public music switched on), but For
+			-- You, Explore and the genres only fill as the catalogue streams in, so
+			-- whatever listens later is handed the parts that already arrived
+			local chunkSignal = Audios.ChunkLoaded
+			local realConnect = chunkSignal.Connect
+			chunkSignal.Connect = function(self, handler)
+				if self == chunkSignal and type(AudiosLoaded) == "table" then
+					for index, chunk in pairs(AudiosLoaded) do
+						if type(chunk) == "table" and #chunk > 0 then
+							local okReplay, problem = pcall(handler, index, chunk)
+							if not okReplay then
+								warn("[MASTERS] couldn't refill Discovery: " .. tostring(problem))
+							end
+						end
+					end
+				end
+				return realConnect(self, handler)
+			end
 
 			-- Covers: the song's picture, else its category's, else Masters' own
 			local originalCover = Utilities.GetCoverForSong
@@ -5261,19 +5481,57 @@ do
 			if layer then
 				layer:GetPropertyChangedSignal("Visible"):Connect(hideLayer)
 			end
+			-- Masters is laid out for 800x450, so a bigger window scales it up
+			-- (and a smaller one leaves it as it is) instead of stretching the gaps
+			local interfaceScale = Interface:FindFirstChildOfClass("UIScale")
+			if not interfaceScale then
+				interfaceScale = Instance.new("UIScale")
+				interfaceScale.Parent = Interface
+			end
+			local resizeConnection
+			local function rescale()
+				local holder = Interface.Parent
+				local scale = 1
+				if Bridge.attached and holder and holder:IsA("GuiObject") then
+					local size = holder.AbsoluteSize
+					if size.X > 0 and size.Y > 0 then
+						scale = math.max(1, math.min(size.X / 800, size.Y / 450))
+					end
+				end
+				Bridge.scale = scale
+				interfaceScale.Scale = scale
+				if Main.IsFullscreen() then
+					Interface.Size = _G.MastersEmbedSize()
+				end
+			end
 			Bridge.attach = function(container)
 				Bridge.attached = true
 				ui.Enabled = true
 				Interface.Parent = container
 				hideLayer()
+				if resizeConnection then
+					resizeConnection:Disconnect()
+				end
+				resizeConnection = container:GetPropertyChangedSignal("AbsoluteSize"):Connect(rescale)
+				rescale()
 				originalSetState("Full")
+				task.delay(0.6, function()
+					if Bridge.attached then
+						rescale()
+					end
+				end)
 			end
 			Bridge.detach = function()
 				Bridge.attached = false
+				if resizeConnection then
+					resizeConnection:Disconnect()
+					resizeConnection = nil
+				end
 				pcall(function()
 					Queue.Pause()
 				end)
 				Interface.Parent = ui
+				rescale()
 				ui.Enabled = false
 			end
 			Bridge.ready = true
@@ -5443,6 +5701,10 @@ local function createMacDesktop(session)
 
 	local refreshDock, refreshMenuBar, openApp, dockIconCenter, closeMenu
 	local dock
+	-- Full screen: the menu bar and Dock slide away while a full-screen window
+	-- is in front (see updateFullscreenChrome, after the Dock)
+	local updateFullscreenChrome
+	local chromeHidden = {menu = false, dock = false}
 	local openMenu = nil -- {panel, catcher, button}
 
 	local dockHeight = D.dockIcon + 2 * D.dockPadding
@@ -5522,6 +5784,9 @@ local function createMacDesktop(session)
 		frontWindow = win
 		setWindowActive(win, true)
 		refreshMenuBar()
+		if updateFullscreenChrome then
+			updateFullscreenChrome()
+		end
 	end
 
 	-- Fades, scales and moves a window as one piece by riding it in a
@@ -5607,8 +5872,8 @@ local function createMacDesktop(session)
 			Name = "Body", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 0,
 			BackgroundColor3 = spec.background or C.window, ZIndex = 2,
 		})
-		macCorner(body, D.windowRadius)
-		macStroke(body, if spec.dark then Color3.new(0, 0, 0) else C.line, if spec.dark then 0.4 else 0.86, 1)
+		local bodyCorner = macCorner(body, D.windowRadius)
+		local bodyStroke = macStroke(body, if spec.dark then Color3.new(0, 0, 0) else C.line, if spec.dark then 0.4 else 0.86, 1)
 		win.frame, win.body, win.shadow = frame, body, shadow
 
 		-- Title bar: drag to move, double-click to zoom
@@ -5851,6 +6116,9 @@ local function createMacDesktop(session)
 			end
 			refreshDock()
 			refreshMenuBar()
+			if updateFullscreenChrome then
+				updateFullscreenChrome()
+			end
 			if instant or win.minimized or not root.Visible then
 				frame:Destroy()
 				return
@@ -5884,6 +6152,9 @@ local function createMacDesktop(session)
 				end
 			end
 			refreshDock()
+			if updateFullscreenChrome then
+				updateFullscreenChrome()
+			end
 			local target = dockIconCenter(win.app)
 			task.spawn(function()
 				animateWindow(win, TweenInfo.new(0.32, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {}, {scale = 0.08, transparency = 1, center = target})
@@ -5916,6 +6187,85 @@ local function createMacDesktop(session)
 				local zx, zy, zw, zh = workArea()
 				tween(frame, 0.3, {Position = UDim2.fromOffset(zx, zy), Size = UDim2.fromOffset(zw, zh)})
 			end
+		end
+
+		-- Full screen (for apps that offer it, like YouTube's player): the window
+		-- covers the whole screen with no title bar, corners or shadow. It stays
+		-- an ordinary window, so others still open and come in front of it; the
+		-- menu bar and Dock make way while it's the front window.
+		local beforeFullscreen = nil
+		function win.setFullscreen(on)
+			on = on == true
+			if win.closed or on == (win.fullscreen == true) then
+				return
+			end
+			win.fullscreen = on
+			if drag and drag.win == win then
+				drag = nil
+			end
+			if resize and resize.win == win then
+				resize = nil
+				UserInputService.MouseIcon = ""
+			end
+			if on then
+				beforeFullscreen = {
+					position = frame.Position, size = frame.Size, radius = bodyCorner.CornerRadius, stroke = bodyStroke.Transparency,
+					contentPosition = win.content.Position, contentSize = win.content.Size,
+				}
+				tween(frame, 0.3, {Position = UDim2.fromOffset(0, 0), Size = UDim2.fromOffset(screenW, D.height)})
+				tween(bodyCorner, 0.3, {CornerRadius = UDim.new(0, 0)})
+				bodyStroke.Transparency = 1
+				win.content.Position = UDim2.fromOffset(0, 0)
+				win.content.Size = UDim2.fromScale(1, 1)
+			else
+				local saved = beforeFullscreen or {}
+				beforeFullscreen = nil
+				tween(frame, 0.3, {Position = saved.position or frame.Position, Size = saved.size or frame.Size})
+				tween(bodyCorner, 0.3, {CornerRadius = saved.radius or UDim.new(0, D.windowRadius)})
+				bodyStroke.Transparency = saved.stroke or bodyStroke.Transparency
+				win.content.Position = saved.contentPosition or win.content.Position
+				win.content.Size = saved.contentSize or win.content.Size
+			end
+			shadow.Visible = not on
+			handle.Visible = not on
+			titleLabel.Visible = not on
+			lightsFrame.Visible = not on
+			if win.sidebar then
+				win.sidebar.Visible = not on
+			end
+			for _, child in ipairs(frame:GetChildren()) do
+				if child.Name == "Resize" then
+					child.Visible = not on
+				end
+			end
+			if win.onFullscreen then
+				task.spawn(win.onFullscreen, on)
+			end
+			if updateFullscreenChrome then
+				updateFullscreenChrome()
+			end
+		end
+
+		-- Whether the pointer is on this window, with no other window, the menu
+		-- bar, a menu or the Dock in front of it there
+		function win.pointerOver()
+			if win.closed or win.minimized or not root.Visible or openMenu then
+				return false
+			end
+			local point = UserInputService:GetMouseLocation()
+			if point.X < 0 or point.Y < 0 then
+				return false
+			end
+			if (point.Y <= D.menuHeight * s and not chromeHidden.menu) or (dock and not chromeHidden.dock and pointIn(dock, point)) then
+				return false
+			end
+			for i = #windows, 1, -1 do
+				local other = windows[i]
+				if not other.minimized and not other.closed and other.frame.Parent == windowLayer and pointIn(other.body, point) then
+					return other == win
+				end
+			end
+			return false
 		end
 
 		-- Stretching: drag an edge or a corner. The zones straddle the window's
@@ -6037,7 +6387,7 @@ local function createMacDesktop(session)
 			return
 		end
 		local point = UserInputService:GetMouseLocation()
-		if openMenu or point.Y <= D.menuHeight * s or pointIn(dock, point) then
+		if openMenu or (point.Y <= D.menuHeight * s and not chromeHidden.menu) or (pointIn(dock, point) and not chromeHidden.dock) then
 			return
 		end
 		for i = #windows, 1, -1 do
@@ -6507,6 +6857,16 @@ local function createMacDesktop(session)
 				{"3D Scene", function()
 					session.setBackground("scene", true)
 				end, checked = session.mode == "scene"},
+				"-",
+				-- (windows that can go full screen say so with `canFullscreen`)
+				(function()
+					local win = frontWindow
+					local on = win ~= nil and win.fullscreen == true
+					local allowed = win ~= nil and not win.closed and (on or (win.canFullscreen and win.canFullscreen()))
+					return {if on then "Exit Full Screen" else "Enter Full Screen", if allowed then function()
+						win.setFullscreen(not on)
+					end else nil}
+				end)(),
 			}
 		end},
 		{"Window", function()
@@ -6992,6 +7352,82 @@ local function createMacDesktop(session)
 		applyDockStyle()
 	end
 	table.insert(layoutCallbacks, layoutDockGlass)
+
+	-- ---------- Full screen ----------
+	-- While the front window is full screen the menu bar and Dock slide out of
+	-- the way. Touching the top or bottom edge of the screen brings each one
+	-- back until the pointer leaves it; another window in front brings both back.
+	local chromeRevealed = {menu = false, dock = false}
+	local function setChrome(part, hidden)
+		if chromeHidden[part] == hidden then
+			return
+		end
+		chromeHidden[part] = hidden
+		local direction = if hidden then Enum.EasingDirection.In else Enum.EasingDirection.Out
+		if part == "menu" then
+			tween(menuBar, 0.25, {Position = if hidden then UDim2.fromOffset(0, -D.menuHeight - 4) else UDim2.fromOffset(0, 0)}, Enum.EasingStyle.Quad, direction)
+		else
+			tween(dock, 0.25, {Position = if hidden then UDim2.new(0.5, 0, 1, dockHeight + 12) else UDim2.new(0.5, 0, 1, -D.dockBottom)}, Enum.EasingStyle.Quad, direction)
+		end
+	end
+	function updateFullscreenChrome()
+		local front = frontWindow
+		if not (root.Visible and front and front.fullscreen and not front.minimized and not front.closed) then
+			chromeRevealed.menu, chromeRevealed.dock, chromeRevealed.lastY = false, false, nil
+			setChrome("menu", false)
+			setChrome("dock", false)
+			return
+		end
+		-- Outside the Roblox window the pointer reads as -1, -1, so where it
+		-- was last counts (leaving through the bottom keeps the Dock up)
+		local mouse = UserInputService:GetMouseLocation()
+		if mouse.X >= 0 and mouse.Y >= 0 then
+			chromeRevealed.lastY = mouse.Y / s
+		end
+		local y = chromeRevealed.lastY or D.height / 2
+		-- Nothing comes up while a mouse button is held (dragging, selecting)
+		local holding = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+			or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+		if openMenu then
+			setChrome("menu", false)
+		elseif y <= 3 and not holding then
+			chromeRevealed.menu = true
+			setChrome("menu", false)
+		elseif not (chromeRevealed.menu and y <= D.menuHeight + 10) then
+			chromeRevealed.menu = false
+			setChrome("menu", true)
+		end
+		-- (the bottom strip is a little tall: a windowed Roblox doesn't let the
+		-- pointer rest on its very last pixel)
+		if y >= D.height - 12 and not holding then
+			chromeRevealed.dock = true
+			setChrome("dock", false)
+		elseif not (chromeRevealed.dock and y >= dockTop() - 16) then
+			chromeRevealed.dock = false
+			setChrome("dock", true)
+		end
+	end
+	-- Letting go at the bottom edge after a drag brings the Dock up too
+	connect(UserInputService.InputEnded, function(input)
+		if (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.MouseButton2)
+			and frontWindow and frontWindow.fullscreen then
+			updateFullscreenChrome()
+		end
+	end)
+	connect(UserInputService.InputChanged, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement and (chromeHidden.menu or chromeHidden.dock or (frontWindow and frontWindow.fullscreen)) then
+			updateFullscreenChrome()
+		end
+	end)
+	-- A full-screen window keeps covering the screen when the screen changes size
+	table.insert(layoutCallbacks, function()
+		for _, win in ipairs(windows) do
+			if win.fullscreen and not win.closed then
+				win.frame.Position = UDim2.fromOffset(0, 0)
+				win.frame.Size = UDim2.fromOffset(screenW, D.height)
+			end
+		end
+	end)
 
 	-- App name tooltip above the Dock
 	local tooltip = macNew("Frame", {
@@ -7893,8 +8329,9 @@ local function createMacDesktop(session)
 						end
 					end
 				end
-				-- (a picture file that isn't there falls back to cover.png or cover.jpg)
-				local image = info.image
+				-- (a picture file that isn't there falls back to cover.png or cover.jpg;
+				-- "cover" works the same as "image")
+				local image = if info.image ~= nil then info.image else info.cover
 				if type(image) == "string" and not image:match("^%s*https?://") and not image:match("^%s*rbx%w*://") and not image:match("^%s*%d+%s*$") then
 					local relative = image:match("^%s*(.-)%s*$"):gsub("\\", "/"):gsub("^%./", "")
 					if relative == "" or not (fileExists(path .. "/" .. relative) or fileExists(relative)) then
@@ -7929,7 +8366,7 @@ local function createMacDesktop(session)
 							path = entry.path, file = entry.name, category = node,
 							title = textOf(detail.title) or (entry.name:gsub("%.%w+$", "")),
 							artist = textOf(detail.artist) or node.artist,
-							image = detail.image or pictures[bare .. ".png"] or pictures[bare .. ".jpg"] or pictures[bare .. ".jpeg"],
+							image = detail.image or detail.cover or pictures[bare .. ".png"] or pictures[bare .. ".jpg"] or pictures[bare .. ".jpeg"],
 							volume = if songVolume then math.clamp(songVolume, 0, 2) else nil,
 							order = order[key] or order[bare] or math.huge,
 							lyrics = lyrics,
@@ -10137,10 +10574,29 @@ local function createMacDesktop(session)
 					BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0, Position = UDim2.fromOffset(20, 6), Size = UDim2.new(1, -40, 1, -112),
 					ClipsDescendants = true, ZIndex = 6, Parent = playerView,
 				})
-				macCorner(stage, 14)
+				local stageCorner = macCorner(stage, 14)
 				local screen = macNew("ImageLabel", {
 					BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Fit, Size = UDim2.fromScale(1, 1), ZIndex = 6, Parent = stage,
 				})
+				-- Clicking the picture plays or pauses it; double-clicking goes full screen
+				local screenButton = macButton(stage, {Size = UDim2.fromScale(1, 1), ZIndex = 7})
+				-- Full screen: shades at the top and bottom so the title and the
+				-- controls over the picture stay readable
+				local function shade(top)
+					local frame = macNew("Frame", {
+						BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0, AnchorPoint = Vector2.new(0, if top then 0 else 1),
+						Position = UDim2.fromScale(0, if top then 0 else 1), Size = UDim2.new(1, 0, 0, if top then 110 else 150),
+						Visible = false, ZIndex = 7, Parent = stage,
+					})
+					macNew("UIGradient", {
+						Rotation = 90, Parent = frame,
+						Transparency = if top
+							then NumberSequence.new({NumberSequenceKeypoint.new(0, 0.35), NumberSequenceKeypoint.new(1, 1)})
+							else NumberSequence.new({NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(1, 0.25)}),
+					})
+					return frame
+				end
+				local topShade, bottomShade = shade(true), shade(false)
 				local stageStatus = macLabel(stage, "", 16, Enum.FontWeight.Medium, white, {
 					AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, -60, 0, 60),
 					TextXAlignment = Enum.TextXAlignment.Center, TextWrapped = true, TextTransparency = 0.15, ZIndex = 8,
@@ -10186,7 +10642,7 @@ local function createMacDesktop(session)
 				})
 				macCorner(liveDot, UDim.new(1, 0))
 				local progress = macButton(controls, {
-					Position = UDim2.new(0, 176, 0.5, -8), Size = UDim2.new(1, -176 - 100, 0, 16), ZIndex = 7,
+					Position = UDim2.new(0, 176, 0.5, -8), Size = UDim2.new(1, -176 - 146, 0, 16), ZIndex = 7,
 				})
 				local track = macNew("Frame", {
 					BackgroundColor3 = white, BackgroundTransparency = 0.75, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5),
@@ -10201,13 +10657,41 @@ local function createMacDesktop(session)
 				})
 				macCorner(knob, UDim.new(1, 0))
 				local muteButton = macButton(controls, {
-					AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.fromOffset(86, 36),
+					AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -46, 0, 0), Size = UDim2.fromOffset(86, 36),
 					BackgroundTransparency = 0, BackgroundColor3 = CHIP, ZIndex = 7,
 				})
 				macCorner(muteButton, UDim.new(1, 0))
 				local muteLabel = macLabel(muteButton, "Mute", 13, Enum.FontWeight.SemiBold, white, {
 					Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 8,
 				})
+				-- Full screen, at the end of the controls: four corners pointing out
+				-- (go full screen) or in (come back)
+				local fullscreenButton = roundButton(controls, {
+					AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), BackgroundTransparency = 0, BackgroundColor3 = CHIP, ZIndex = 7,
+				})
+				local function cornersIcon(inward)
+					local icon = macNew("Frame", {
+						BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+						Size = UDim2.fromOffset(14, 14), ZIndex = 8, Parent = fullscreenButton,
+					})
+					for _, corner in ipairs({{0, 0}, {1, 0}, {0, 1}, {1, 1}}) do
+						-- each corner is an L of two bars meeting at `point`, running along `arms`
+						local toward = Vector2.new(if corner[1] == 0 then 1 else -1, if corner[2] == 0 then 1 else -1)
+						local point = if inward then Vector2.new(if corner[1] == 0 then 5 else 9, if corner[2] == 0 then 5 else 9) else Vector2.new(corner[1] * 14, corner[2] * 14)
+						local arms = if inward then -toward else toward
+						for _, reach in ipairs({Vector2.new(arms.X * 5, arms.Y * 2), Vector2.new(arms.X * 2, arms.Y * 5)}) do
+							local x0, y0 = math.min(point.X, point.X + reach.X), math.min(point.Y, point.Y + reach.Y)
+							local bar = macNew("Frame", {
+								BackgroundColor3 = white, BorderSizePixel = 0, Position = UDim2.fromOffset(x0, y0),
+								Size = UDim2.fromOffset(math.abs(reach.X), math.abs(reach.Y)), ZIndex = 8, Parent = icon,
+							})
+							macCorner(bar, 1)
+						end
+					end
+					return icon
+				end
+				local enterIcon, exitIcon = cornersIcon(false), cornersIcon(true)
+				exitIcon.Visible = false
 				local videoTitle = macLabel(playerView, "", 17, Enum.FontWeight.Bold, white, {
 					Position = UDim2.new(0, 22, 1, -56), Size = UDim2.new(1, -44, 0, 24), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 6,
 				})
@@ -10419,6 +10903,99 @@ local function createMacDesktop(session)
 					pauseIcon.Visible = playing
 				end
 
+				-- ---- Full screen ----
+				-- The window covers the screen and the picture fills it, with the
+				-- title and controls over it. They get out of the way while the
+				-- pointer rests, and come back when it moves (and stay while paused).
+				local navWanted = {up = false, down = false}
+				local lastActivity = os.clock()
+				local overlayShown = true
+				local function paintOverlay(force)
+					local fullscreen = win.fullscreen == true
+					-- (full screen they go the moment the pointer is on something in
+					-- front of the video: another window, the Dock, the menu bar)
+					local show = not fullscreen or (win.pointerOver() and (not player.info or player.paused or player.finished
+						or stageStatus.Visible or os.clock() - lastActivity < 2.5))
+					if show == overlayShown and not force then
+						return
+					end
+					overlayShown = show
+					controls.Visible = show
+					videoTitle.Visible = show
+					videoChannel.Visible = show
+					backButton.Visible = show
+					topShade.Visible = fullscreen and show
+					bottomShade.Visible = fullscreen and show
+					upButton.Visible = show and navWanted.up
+					downButton.Visible = show and navWanted.down
+				end
+				local function layoutPlayer()
+					local fullscreen = win.fullscreen == true
+					stage.Position = if fullscreen then UDim2.new() else UDim2.fromOffset(20, 6)
+					stage.Size = if fullscreen then UDim2.fromScale(1, 1) else UDim2.new(1, -40, 1, -112)
+					stageCorner.CornerRadius = UDim.new(0, if fullscreen then 0 else 14)
+					controls.Position = if fullscreen then UDim2.new(0, 28, 1, -64) else UDim2.new(0, 20, 1, -100)
+					controls.Size = if fullscreen then UDim2.new(1, -56, 0, 36) else UDim2.new(1, -40, 0, 36)
+					-- (full screen, the back button and title start right of Roblox's own buttons)
+					local inset = game:GetService("GuiService").TopbarInset
+					local left = if fullscreen and inset.Min.X > 0 then inset.Min.X / getScale() + 6 else 12
+					backButton.Position = UDim2.fromOffset(left, 12)
+					videoTitle.Position = if fullscreen then UDim2.fromOffset(left + 50, 13) else UDim2.new(0, 22, 1, -56)
+					videoTitle.Size = if fullscreen then UDim2.new(1, -(left + 50) - 40, 0, 24) else UDim2.new(1, -44, 0, 24)
+					videoChannel.Position = if fullscreen then UDim2.fromOffset(left + 50, 36) else UDim2.new(0, 22, 1, -30)
+					videoChannel.Size = if fullscreen then UDim2.new(1, -(left + 50) - 40, 0, 18) else UDim2.new(1, -44, 0, 18)
+					playerView.BackgroundColor3 = if fullscreen then Color3.new(0, 0, 0) else Color3.fromRGB(15, 15, 15)
+					enterIcon.Visible = not fullscreen
+					exitIcon.Visible = fullscreen
+					lastActivity = os.clock()
+					paintOverlay(true)
+				end
+				win.onFullscreen = layoutPlayer
+				-- (only while a video is open)
+				function win.canFullscreen()
+					return playerView.Visible
+				end
+				local function setFullscreen(on)
+					if on and not playerView.Visible then
+						return
+					end
+					win.setFullscreen(on)
+				end
+				table.insert(win.cleanup, RunService.RenderStepped:Connect(function()
+					paintOverlay()
+				end))
+				-- (moving counts only on the video itself)
+				table.insert(win.cleanup, UserInputService.InputChanged:Connect(function(input)
+					if input.UserInputType == Enum.UserInputType.MouseMovement and win.pointerOver() then
+						lastActivity = os.clock()
+					end
+				end))
+				-- F goes in and out of full screen while this window is in front and
+				-- nothing is being typed. (Not Roblox's "processed" flag: with the
+				-- pointer over a button, like the whole video, every key counts as
+				-- processed.)
+				table.insert(win.cleanup, UserInputService.InputBegan:Connect(function(input)
+					if input.UserInputType ~= Enum.UserInputType.Keyboard then
+						if win.pointerOver() then
+							lastActivity = os.clock()
+						end
+						return
+					end
+					if input.KeyCode ~= Enum.KeyCode.F or not win.active or UserInputService:GetFocusedTextBox() then
+						return
+					end
+					-- (nor while typing in Roblox's chat, or with Roblox's menu open)
+					local busy = false
+					pcall(function()
+						busy = game:GetService("TextChatService").ChatInputBarConfiguration.IsFocused
+							or game:GetService("GuiService").MenuIsOpen
+					end)
+					if busy then
+						return
+					end
+					setFullscreen(not win.fullscreen)
+				end))
+
 				-- Plays `item` from `startAt` seconds
 				local function startPlayback(item, startAt)
 					stopPlayback()
@@ -10426,8 +11003,9 @@ local function createMacDesktop(session)
 					player.paused = false
 					local vertical = item.short == true
 					playerView.Visible = true
-					upButton.Visible = vertical and playingIndex ~= nil and playingIndex > 1
-					downButton.Visible = vertical and playingIndex ~= nil and playingIndex < #results
+					navWanted.up = vertical and playingIndex ~= nil and playingIndex > 1
+					navWanted.down = vertical and playingIndex ~= nil and playingIndex < #results
+					paintOverlay(true)
 					videoTitle.Text = item.title or ""
 					videoChannel.Text = item.channel or ""
 					setStatus("Loading…")
@@ -10522,7 +11100,7 @@ local function createMacDesktop(session)
 					paintPlayButton()
 				end
 
-				playButton.MouseButton1Click:Connect(function()
+				local function togglePlay()
 					if not playingItem then
 						return
 					end
@@ -10531,6 +11109,28 @@ local function createMacDesktop(session)
 					elseif player.info then
 						setPaused(not player.paused)
 					end
+				end
+				playButton.MouseButton1Click:Connect(togglePlay)
+				fullscreenButton.MouseButton1Click:Connect(function()
+					setFullscreen(not win.fullscreen)
+				end)
+				-- One click on the picture plays or pauses; a second one straight
+				-- after makes it a double-click, which goes in or out of full screen
+				local pendingClick = nil
+				screenButton.MouseButton1Click:Connect(function()
+					if pendingClick then
+						pendingClick = nil
+						setFullscreen(not win.fullscreen)
+						return
+					end
+					local click = {}
+					pendingClick = click
+					task.delay(0.3, function()
+						if pendingClick == click then
+							pendingClick = nil
+							togglePlay()
+						end
+					end)
 				end)
 				progress.MouseButton1Down:Connect(function(mouseX)
 					local info = player.info
@@ -10551,6 +11151,7 @@ local function createMacDesktop(session)
 					stopPlayback()
 					playingItem, playingIndex = nil, nil
 					playerView.Visible = false
+					setFullscreen(false)
 				end)
 				local function step(delta)
 					local index = (playingIndex or 0) + delta
@@ -10684,6 +11285,7 @@ local function createMacDesktop(session)
 					if playerView.Visible then
 						stopPlayback()
 						playerView.Visible = false
+						setFullscreen(false)
 					end
 					handle(request)
 				end
@@ -14405,6 +15007,8 @@ local function createMacDesktop(session)
 		local hiddenDock = UDim2.new(0.5, 0, 1, dockHeight + 12)
 		menuBar.Position = hiddenMenu
 		dock.Position = hiddenDock
+		-- (they slide in below; a full-screen window in front sends them away again)
+		chromeHidden.menu, chromeHidden.dock = false, false
 		shade.BackgroundTransparency = 1
 		tween(menuBar, 0.55, {Position = UDim2.fromOffset(0, 0)})
 		task.delay(0.08, function()
