@@ -8,7 +8,8 @@
   "songs": {
     "carl dance.mp3": {
       "title": "Carl Dance",
-      "artist": "GroovyDominoes52"
+      "artist": "GroovyDominoes52",
+      "cover": "carl_dance.png"
     },
     "Farex Pull My Pearl.mp3": {
       "title": "Farex Pull My Pearl",
