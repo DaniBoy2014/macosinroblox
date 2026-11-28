@@ -300,6 +300,41 @@ python -m lyricsync macos
 (The last one lists your categories. If your executor isn't Real, point it at
 its workspace once with `python -m lyricsync macos --workspace PATH`.)
 
+**✨ Clean Up** fixes what Whisper gets wrong: lines that break mid-sentence
+and misheard words. Claude (Sonnet 5.5) regroups the words into one sung
+phrase per line and corrects them, and every line keeps Whisper's own timing.
+Add a note to say what else to fix. It needs a Claude API key (Set Key…, or
+the one you gave macOS in System Settings > Ask).
+
+### Lyric Studio in macOS
+
+The **Lyric Studio** app (in the Dock) does the same inside macOS, without
+Python:
+
+- The sidebar lists every song in Music. **Open File…** brings a song in from
+  your PC with Real's file picker and puts it in the category you type.
+- **Auto-Sync** writes and times the lyrics. Whisper can't run inside Roblox,
+  so it sends the song to Groq's Whisper, which is free: make a key at
+  console.groq.com and paste it in when asked. It's kept in
+  `coolui_assets/groq_api_key.txt` and only sent to Groq.
+- **✨ Clean Up** asks Claude Sonnet 5.5 to fix the line breaks and words, with
+  your own note if you add one. It uses your Claude key from System Settings >
+  Ask and is billed to your Anthropic account (a few cents a song). **Undo
+  Clean Up** puts it back.
+- Play the song and edit as it goes: click a time to jump there, type over a
+  line, and use **Start Here**, **− 0.1 s** and **+ 0.1 s** to move the chosen
+  line's start. **+ Line** adds one where the song is.
+- **Save** writes `<song>.lyrics.json` next to the song, and Music shows it.
+
+**Upload** (the music repo's owner only) puts the song, its lyrics and its
+cover in this repo's `music/` folder and adds it to the category's
+`info.json`, in one commit. It only shows for the Roblox account in
+`MUSIC_REPO_OWNER` (coolui.lua), and it needs a GitHub token that can write
+to the repo (a fine-grained token with Contents: Read and write), kept in
+`coolui_assets/github_token.txt` and only sent to GitHub. Without that token
+nobody else can change the repo, whatever they edit in their copy of the
+script.
+
 ## The YouTube helper
 
 Roblox can't play video on its own (it won't load a video file a script

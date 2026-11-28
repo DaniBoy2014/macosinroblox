@@ -3728,6 +3728,7 @@ local MAC_APPS = {
 	{id = "notes", name = "Notes", icon = MAC_DESKTOP_ICONS.notes, top = Color3.fromRGB(255, 228, 120), bottom = Color3.fromRGB(247, 184, 34)},
 	{id = "chat", name = "Chat", icon = MAC_DESKTOP_ICONS.chat, top = Color3.fromRGB(104, 232, 116), bottom = Color3.fromRGB(28, 188, 62)},
 	{id = "music", name = "Music", icon = MAC_DESKTOP_ICONS.music, top = Color3.fromRGB(255, 110, 132), bottom = Color3.fromRGB(236, 34, 76)},
+	{id = "lyrics", name = "Lyric Studio", icon = MAC_DESKTOP_ICONS.fileText, top = Color3.fromRGB(196, 132, 255), bottom = Color3.fromRGB(122, 60, 226)},
 	{id = "youtube", name = "YouTube", icon = MAC_DESKTOP_ICONS.play, top = Color3.fromRGB(255, 78, 78), bottom = Color3.fromRGB(214, 0, 24)},
 	{id = "timer", name = "Timer", icon = MAC_DESKTOP_ICONS.timer, top = Color3.fromRGB(255, 184, 72), bottom = Color3.fromRGB(255, 122, 0)},
 	{id = "terminal", name = "Terminal", icon = MAC_DESKTOP_ICONS.terminal, top = Color3.fromRGB(76, 76, 82), bottom = Color3.fromRGB(26, 26, 30)},
@@ -10206,6 +10207,1465 @@ local function createMacDesktop(session)
 				end,
 			})
 		end
+
+		-- ---------- Lyric Studio ----------
+		-- The PC's Lyric Studio, inside macOS: pick a song from Music (or bring
+		-- one in from the PC with Open File…), Auto-Sync it, tidy it with Clean
+		-- Up, fix lines and times while it plays, and Save the lyrics next to the
+		-- song (Music shows them straight away). Whisper can't run inside Roblox,
+		-- so Auto-Sync sends the song to Groq's Whisper (a free key from
+		-- console.groq.com). Clean Up asks Claude Sonnet 5.5 with the Ask key
+		-- (System Settings > Ask). The music repo's owner also gets Upload.
+		appBuilders.lyrics = function(args)
+			local LYRICS_MODEL = "claude-sonnet-5-5"
+			-- Only this Roblox account sees Upload, and it also needs a GitHub token
+			-- that can push to ASSET_REPO: nobody else can change the repo
+			local MUSIC_REPO_OWNER = 3681686378
+			local GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+			local GROQ_LIMIT = 24 * 1024 * 1024
+			local SoundService = game:GetService("SoundService")
+			local Players = game:GetService("Players")
+
+			-- A key kept in a file of its own (never in settings.json), shown masked
+			local function secretFile(path)
+				local store = {}
+				function store.read()
+					local ok, value = pcall(function()
+						return if isfile(path) then readfile(path) else nil
+					end)
+					value = if ok and type(value) == "string" then value:match("^%s*(.-)%s*$") else nil
+					return if value and value ~= "" then value else nil
+				end
+				function store.save(value)
+					return pcall(function()
+						if not isfolder(MACOS_FOLDER) then
+							makefolder(MACOS_FOLDER)
+						end
+						writefile(path, value)
+					end)
+				end
+				return store
+			end
+			local groqKey = secretFile(MACOS_FOLDER .. "/groq_api_key.txt")
+			local githubToken = secretFile(MACOS_FOLDER .. "/github_token.txt")
+			local function masked(value)
+				return value:sub(1, 6) .. "…" .. value:sub(-4)
+			end
+
+			local function web(options)
+				local send = (syn and syn.request) or http_request or request or (http and http.request)
+				if not send then
+					return nil, "This executor can't make web requests."
+				end
+				local ok, response = pcall(send, options)
+				if not ok or type(response) ~= "table" then
+					return nil, "Couldn't connect. Check your connection and try again."
+				end
+				return response
+			end
+			local function decode(text)
+				local ok, value = pcall(HttpService.JSONDecode, HttpService, text or "")
+				return if ok then value else nil
+			end
+			local function round3(value)
+				return math.floor(value * 1000 + 0.5) / 1000
+			end
+			local function timeText(seconds)
+				seconds = math.max(0, seconds or 0)
+				return string.format("%d:%05.2f", seconds // 60, seconds % 60)
+			end
+			local function isLyric(entry)
+				return type(entry) == "table" and entry.Id ~= "CERTIFICATION" and not tostring(entry.Id or ""):match("^GAP_")
+					and type(entry.Line) == "string" and entry.Line:match("%S") ~= nil
+			end
+			local function normal(text)
+				return (text:lower():gsub("[^%w'\128-\255]", ""))
+			end
+
+			-- ---- Lines from words (like lyricsync) and the lyrics document ----
+			local function groupWords(words)
+				local lines, current = {}, nil
+				for _, word in ipairs(words) do
+					if current then
+						local joined = current.text .. " " .. word.text
+						if word.start - current.finish >= 0.7 or #joined > 42 or word.finish - current.start > 7
+							or current.text:match("[%.%?!]$") then
+							table.insert(lines, current)
+							current = nil
+						else
+							current.text, current.finish = joined, word.finish
+						end
+					end
+					if not current then
+						current = {text = word.text, start = word.start, finish = word.finish}
+					end
+				end
+				if current then
+					table.insert(lines, current)
+				end
+				return lines
+			end
+			-- Each line stays up until the next starts, breaks of 6 s or more get a
+			-- blank line, and the credits (if any) come last
+			local function buildDocument(lines, old)
+				local items = {}
+				for i, line in ipairs(lines) do
+					table.insert(items, line)
+					local nextLine = lines[i + 1]
+					if nextLine and nextLine.start - line.finish >= 6 then
+						table.insert(items, {text = "", start = line.finish, finish = nextLine.start, gap = true})
+					end
+				end
+				local entries, number = {}, 0
+				for i, item in ipairs(items) do
+					local nextItem = items[i + 1]
+					local finish = if nextItem then math.max(nextItem.start, item.start + 0.001) else math.max(item.finish, item.start + 0.05)
+					local id
+					if item.gap then
+						id = "GAP_" .. i
+					else
+						number += 1
+						id = "L" .. number
+					end
+					entries[i] = {RightAligned = false, Line = item.text, Id = id, TimeStart = round3(item.start), TimeEnd = round3(finish), Adlibs = {}}
+				end
+				for _, entry in ipairs(old and old.Lyrics or {}) do
+					if type(entry) == "table" and entry.Id == "CERTIFICATION" and #entries > 0 then
+						local credits = table.clone(entry)
+						credits.TimeStart = entries[#entries].TimeEnd
+						credits.TimeEnd = math.max(tonumber(entry.TimeEnd) or 0, credits.TimeStart + 0.05)
+						table.insert(entries, credits)
+					end
+				end
+				return {SoundId = old and old.SoundId or 0, Lyrics = entries, Unsynced = false}
+			end
+			-- Ids in order (L1, L2…, GAP_<place>), as lyricsync numbers them
+			local function renumber(doc)
+				local number = 0
+				for i, entry in ipairs(doc.Lyrics) do
+					if entry.Id ~= "CERTIFICATION" then
+						if entry.Line:match("%S") then
+							number += 1
+							entry.Id = "L" .. number
+						else
+							entry.Id = "GAP_" .. i
+						end
+					end
+				end
+			end
+
+			-- ---- Auto-Sync: Groq's Whisper ----
+			local function groqWords(key, path)
+				local okRead, data = pcall(readfile, path)
+				if not okRead or type(data) ~= "string" then
+					return nil, "The song couldn't be read."
+				end
+				if #data > GROQ_LIMIT then
+					return nil, string.format("Groq takes songs up to 24 MB, and this one is %.1f MB.", #data / 1048576)
+				end
+				local boundary = "macOSLyricStudio" .. HttpService:GenerateGUID(false):gsub("%-", "")
+				local parts = {}
+				local function field(name, value)
+					table.insert(parts, "--" .. boundary .. "\r\nContent-Disposition: form-data; name=\"" .. name .. "\"\r\n\r\n" .. value .. "\r\n")
+				end
+				field("model", "whisper-large-v3-turbo")
+				field("response_format", "verbose_json")
+				field("timestamp_granularities[]", "word")
+				field("timestamp_granularities[]", "segment")
+				field("temperature", "0")
+				local name = (path:match("([^/]+)$") or "song.mp3"):gsub('"', "")
+				local kind = ({mp3 = "audio/mpeg", ogg = "audio/ogg", wav = "audio/wav"})[macExtension(path)] or "application/octet-stream"
+				table.insert(parts, "--" .. boundary .. "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" .. name .. "\"\r\nContent-Type: " .. kind .. "\r\n\r\n")
+				table.insert(parts, data)
+				table.insert(parts, "\r\n--" .. boundary .. "--\r\n")
+				local response, problem = web({
+					Url = GROQ_URL, Method = "POST", Body = table.concat(parts),
+					Headers = {Authorization = "Bearer " .. key, ["Content-Type"] = "multipart/form-data; boundary=" .. boundary},
+				})
+				if not response then
+					return nil, problem
+				end
+				local status = tonumber(response.StatusCode) or 0
+				local result = decode(response.Body)
+				if status ~= 200 then
+					local detail = if type(result) == "table" and type(result.error) == "table" then tostring(result.error.message or "") else ""
+					if status == 401 then
+						return nil, "Groq didn't accept the key. Check you copied all of it."
+					elseif status == 413 then
+						return nil, "The song is too big for Groq."
+					elseif status == 429 then
+						return nil, "Groq says to slow down. Try again in a minute."
+					end
+					return nil, string.format("Groq answered %d%s", status, if detail ~= "" then ": " .. detail else ".")
+				end
+				local words = {}
+				for _, word in ipairs(type(result) == "table" and result.words or {}) do
+					local text = tostring(word.word or ""):match("^%s*(.-)%s*$")
+					local start, finish = tonumber(word.start), tonumber(word["end"])
+					if text ~= "" and text:match("[%w\128-\255]") and start and finish then
+						table.insert(words, {text = text, start = start, finish = math.max(finish, start)})
+					end
+				end
+				if #words == 0 then
+					return nil, "Groq didn't hear any words in this song."
+				end
+				return words
+			end
+
+			-- ---- Clean Up: Claude ----
+			local CLEANUP_PROMPT = [[You clean up song lyrics that Whisper (speech-to-text) transcribed and timed, for a karaoke-style lyrics display.
+
+You get the song's words in order, each numbered and with its start and end time in seconds, and the current line breaks. Return the lyrics as the lines they should be, each line being a run of consecutive words (first_word..last_word, the numbers shown).
+
+Line breaks:
+- One sung phrase or sentence per line, the way a lyrics site would lay the song out. Whisper often puts the end of one sentence at the start of the next line, or the start of the next sentence at the end of this one; move those words to the line they belong to.
+- A gap of about 0.6 s or more between two words is a strong hint of a new line, and a line should rarely span a long gap.
+- Keep lines short enough to read at a glance: usually 3 to 10 words. Split a long run-on line at its natural pause.
+- A repeated chorus keeps the same line breaks every time it comes back.
+
+Words:
+- Fix misheard words using the context, the title and artist, and the same line sung elsewhere in the song. Fix spelling.
+- Capitalize the first word of each line. Keep punctuation light: commas, question marks and exclamation marks where they clearly belong, no full stop at the end of a line.
+- Keep the artist's own wording, slang, contractions, names and swearing. Don't censor, translate or rewrite the meaning.
+- Background vocals and ad-libs go in parentheses inside the line they're sung in.
+- A line's text is its own words (corrected), never words taken from another part of the song.
+- Leave out words that clearly aren't sung (Whisper hallucinations in silence, like "Thank you for watching", or noise transcribed as words) by not including them in any line. Otherwise use every word, in order, with no line overlapping another.
+
+If the user adds a note, follow it; it overrides these defaults.
+
+In "notes", say in one or two short sentences what you changed.]]
+			local CLEANUP_SCHEMA = {
+				type = "object",
+				properties = {
+					lines = {
+						type = "array",
+						items = {
+							type = "object",
+							properties = {text = {type = "string"}, first_word = {type = "integer"}, last_word = {type = "integer"}},
+							required = {"text", "first_word", "last_word"},
+							additionalProperties = false,
+						},
+					},
+					notes = {type = "string"},
+				},
+				required = {"lines", "notes"},
+				additionalProperties = false,
+			}
+			-- The lyrics' words in order, timed: Whisper's own times while the lines
+			-- still read as Groq heard them (walking its words in order), otherwise
+			-- spread across the line
+			local function wordsFor(doc, heard)
+				local words = {}
+				local pointer = 1
+				for _, entry in ipairs(doc.Lyrics) do
+					if isLyric(entry) then
+						local start = tonumber(entry.TimeStart) or 0
+						local finish = math.max(tonumber(entry.TimeEnd) or start, start + 0.05)
+						local tokens = {}
+						for token in entry.Line:gmatch("%S+") do
+							table.insert(tokens, token)
+						end
+						local same = heard ~= nil and #tokens > 0
+						for i, token in ipairs(if same then tokens else {}) do
+							local word = heard[pointer + i - 1]
+							if not word or normal(word.text) ~= normal(token) then
+								same = false
+								break
+							end
+						end
+						if same then
+							for i, token in ipairs(tokens) do
+								local word = heard[pointer + i - 1]
+								table.insert(words, {text = token, start = word.start, finish = word.finish})
+							end
+							pointer += #tokens
+						else
+							-- (and carry on from the first word heard after this line)
+							while heard and heard[pointer] and heard[pointer].start < finish - 0.01 do
+								pointer += 1
+							end
+							local total = 0
+							for _, token in ipairs(tokens) do
+								total += math.max(1, #token)
+							end
+							local position = start
+							for _, token in ipairs(tokens) do
+								local span = (finish - start) * math.max(1, #token) / math.max(1, total)
+								table.insert(words, {text = token, start = round3(position), finish = round3(position + span)})
+								position += span
+							end
+						end
+					end
+				end
+				return words
+			end
+			local function cleanUp(key, doc, heard, note, song)
+				local words = wordsFor(doc, heard)
+				if #words == 0 then
+					return nil, "There are no lyrics to clean up yet."
+				end
+				local text = {}
+				table.insert(text, "Song: " .. (song.title or "unknown") .. (if song.artist and song.artist ~= "" then " by " .. song.artist else ""))
+				table.insert(text, "Words (number [start-end] word):")
+				for i, word in ipairs(words) do
+					table.insert(text, string.format("%d [%.2f-%.2f] %s", i - 1, word.start, word.finish, word.text))
+				end
+				table.insert(text, "")
+				table.insert(text, "Current lines ([start-end] text):")
+				for _, entry in ipairs(doc.Lyrics) do
+					if isLyric(entry) then
+						table.insert(text, string.format("[%.2f-%.2f] %s", tonumber(entry.TimeStart) or 0, tonumber(entry.TimeEnd) or 0, entry.Line))
+					end
+				end
+				table.insert(text, "")
+				table.insert(text, if note:match("%S") then "Note from the user: " .. note else "No note from the user: clean it up in general.")
+				local response, problem = web({
+					Url = "https://api.anthropic.com/v1/messages", Method = "POST",
+					Headers = {["Content-Type"] = "application/json", ["x-api-key"] = key, ["anthropic-version"] = "2026-10-21"},
+					Body = HttpService:JSONEncode({
+						model = LYRICS_MODEL, max_tokens = 16000, system = CLEANUP_PROMPT,
+						messages = {{role = "user", content = table.concat(text, "\n")}},
+						output_config = {effort = "medium", format = {type = "json_schema", schema = CLEANUP_SCHEMA}},
+					}),
+				})
+				if not response then
+					return nil, problem
+				end
+				local status = tonumber(response.StatusCode) or 0
+				local reply = decode(response.Body)
+				if status ~= 200 then
+					local detail = if type(reply) == "table" and type(reply.error) == "table" then tostring(reply.error.message or "") else ""
+					if status == 401 then
+						return nil, "Anthropic didn't accept the Claude key. Check it in System Settings > Ask."
+					elseif status == 429 then
+						return nil, "Too many requests just now. Try again in a moment."
+					elseif status >= 500 then
+						return nil, "Claude is busy right now. Try again in a moment."
+					end
+					return nil, string.format("Claude couldn't answer (%d)%s", status, if detail ~= "" then ": " .. detail else ".")
+				end
+				if type(reply) ~= "table" then
+					return nil, "Claude's reply couldn't be read."
+				elseif reply.stop_reason == "refusal" then
+					return nil, "Claude declined to clean up these lyrics."
+				elseif reply.stop_reason == "max_tokens" then
+					return nil, "The song is too long for one Clean Up."
+				end
+				local answer
+				for _, block in ipairs(reply.content or {}) do
+					if type(block) == "table" and block.type == "text" then
+						answer = decode(block.text)
+					end
+				end
+				if type(answer) ~= "table" or type(answer.lines) ~= "table" then
+					return nil, "Claude's answer couldn't be read."
+				end
+				local lines, previous = {}, -1
+				for _, item in ipairs(answer.lines) do
+					local first, last = tonumber(item.first_word), tonumber(item.last_word)
+					local lineText = tostring(item.text or ""):match("^%s*(.-)%s*$")
+					if lineText ~= "" then
+						if not first or not last or first > last or first <= previous or first < 0 or last >= #words then
+							return nil, "Claude's lines didn't match the song's words, so nothing was changed."
+						end
+						previous = last
+						table.insert(lines, {text = lineText, start = words[first + 1].start, finish = words[last + 1].finish})
+					end
+				end
+				if #lines == 0 then
+					return nil, "Claude returned no lines, so nothing was changed."
+				end
+				return buildDocument(lines, doc), tostring(answer.notes or "")
+			end
+
+			-- ---- info.json: a song's title and artist, added without reformatting ----
+			local function quoted(text)
+				return HttpService:JSONEncode(text)
+			end
+			local function withSong(text, file, title, artist)
+				local info = decode(text)
+				if type(info) ~= "table" then
+					return nil, "its info.json isn't valid JSON"
+				end
+				if type(info.songs) == "table" then
+					if #info.songs > 0 then
+						for _, entry in ipairs(info.songs) do
+							if type(entry) == "table" and tostring(entry.file or ""):lower() == file:lower() then
+								return text
+							end
+						end
+						return nil, "its info.json lists songs in order; add this one to it by hand"
+					end
+					for name in pairs(info.songs) do
+						if tostring(name):lower() == file:lower() then
+							return text
+						end
+					end
+				end
+				local entry = quoted(file) .. ': {"title": ' .. quoted(title) .. (if artist ~= "" then ', "artist": ' .. quoted(artist) else "") .. "}"
+				local newText
+				local _, opened = text:find('"songs"%s*:%s*{')
+				if opened then
+					local indent = text:match('\n([ \t]*)"songs"%s*:') or "  "
+					local rest = text:sub(opened + 1)
+					if rest:match("^%s*}") then
+						newText = text:sub(1, opened) .. "\n" .. indent .. "  " .. entry .. "\n" .. indent .. rest:gsub("^%s*", "")
+					else
+						newText = text:sub(1, opened) .. "\n" .. indent .. "  " .. entry .. "," .. rest
+					end
+				else
+					local body, closing = text:match("^(.*)(}%s*)$")
+					if not body then
+						return nil, "its info.json isn't an object"
+					end
+					body = body:gsub("%s*$", "")
+					newText = body .. (if body:match("{$") then "" else ",") .. '\n  "songs": {\n    ' .. entry .. "\n  }\n}\n"
+				end
+				local check = decode(newText)
+				if type(check) ~= "table" then
+					return nil, "its info.json couldn't be changed safely"
+				end
+				return newText
+			end
+
+			-- ---- Upload: the repo's owner only ----
+			local function base64(data)
+				for _, encode in ipairs({
+					type(crypt) == "table" and crypt.base64encode, type(crypt) == "table" and crypt.base64_encode,
+					type(crypt) == "table" and type(crypt.base64) == "table" and crypt.base64.encode, rawget(getgenv and getgenv() or {}, "base64_encode"),
+				}) do
+					if type(encode) == "function" then
+						local ok, encoded = pcall(encode, data)
+						if ok and type(encoded) == "string" then
+							return encoded
+						end
+					end
+				end
+				local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+				local out = table.create(#data // 3 + 1)
+				for i = 1, #data, 3 do
+					local a, b, c = string.byte(data, i, i + 2)
+					local n = a * 65536 + (b or 0) * 256 + (c or 0)
+					local s1, s2 = n // 262144 % 64 + 1, n // 4096 % 64 + 1
+					local s3, s4 = n // 64 % 64 + 1, n % 64 + 1
+					out[#out + 1] = alphabet:sub(s1, s1) .. alphabet:sub(s2, s2) .. (if b then alphabet:sub(s3, s3) else "=") .. (if c then alphabet:sub(s4, s4) else "=")
+				end
+				return table.concat(out)
+			end
+			local function gitSha(data)
+				local hash = type(crypt) == "table" and crypt.hash
+				if type(hash) ~= "function" then
+					return nil
+				end
+				local ok, digest = pcall(hash, "blob " .. #data .. "\0" .. data, "sha1")
+				return if ok and type(digest) == "string" then digest:lower() else nil
+			end
+			local function github(token, method, path, body)
+				local response, problem = web({
+					Url = "https://api.github.com/repos/" .. ASSET_REPO .. path, Method = method,
+					Body = if body then HttpService:JSONEncode(body) else nil,
+					Headers = {
+						Authorization = "Bearer " .. token, Accept = "application/vnd.github+json",
+						["X-GitHub-Api-Version"] = "2022-11-28", ["User-Agent"] = "macOS-in-Roblox", ["Content-Type"] = "application/json",
+					},
+				})
+				if not response then
+					return nil, problem
+				end
+				local status = tonumber(response.StatusCode) or 0
+				local data = decode(response.Body)
+				if status < 200 or status >= 300 then
+					local message = if type(data) == "table" and data.message then tostring(data.message) else ""
+					if status == 401 then
+						return nil, "GitHub didn't accept the token."
+					elseif status == 403 or status == 404 then
+						return nil, "This token can't write to " .. ASSET_REPO .. (if message ~= "" then " (" .. message .. ")" else "") .. "."
+					end
+					return nil, string.format("GitHub answered %d%s", status, if message ~= "" then ": " .. message else ".")
+				end
+				return data or {}
+			end
+			-- One commit with `files` ({path, data}); files GitHub already has are
+			-- left out. Returns the commit's short id, or nil and why
+			local function upload(token, files, message, progress)
+				progress("Asking GitHub where main is…")
+				local ref, problem = github(token, "GET", "/git/ref/heads/" .. ASSET_BRANCH)
+				if not ref then
+					return nil, problem
+				end
+				local parent = ref.object and ref.object.sha
+				local commit = github(token, "GET", "/git/commits/" .. tostring(parent))
+				local baseTree = commit and commit.tree and commit.tree.sha
+				if not baseTree then
+					return nil, "GitHub's answer about main couldn't be read."
+				end
+				local have = {}
+				local listing = github(token, "GET", "/git/trees/" .. baseTree .. "?recursive=1")
+				for _, item in ipairs(listing and listing.tree or {}) do
+					have[item.path] = item.sha
+				end
+				local entries = {}
+				for i, file in ipairs(files) do
+					local sha = gitSha(file.data)
+					if not sha or have[file.path] ~= sha then
+						progress(string.format("Uploading %d of %d: %s", i, #files, file.path:match("([^/]+)$")))
+						local blob, blobProblem = github(token, "POST", "/git/blobs", {content = base64(file.data), encoding = "base64"})
+						if not blob or not blob.sha then
+							return nil, blobProblem or "GitHub didn't take " .. file.path
+						end
+						table.insert(entries, {path = file.path, mode = "100644", type = "blob", sha = blob.sha})
+					end
+				end
+				if #entries == 0 then
+					return "", nil
+				end
+				progress("Making the commit…")
+				local tree, treeProblem = github(token, "POST", "/git/trees", {base_tree = baseTree, tree = entries})
+				if not tree or not tree.sha then
+					return nil, treeProblem
+				end
+				local made, madeProblem = github(token, "POST", "/git/commits", {message = message, tree = tree.sha, parents = {parent}})
+				if not made or not made.sha then
+					return nil, madeProblem
+				end
+				local moved, moveProblem = github(token, "PATCH", "/git/refs/heads/" .. ASSET_BRANCH, {sha = made.sha})
+				if not moved then
+					return nil, moveProblem
+				end
+				return made.sha:sub(1, 7)
+			end
+
+			-- ---- Open File… (Real's file picker) ----
+			-- What the picker gave back, as (file name, bytes)
+			local function readPicked(item)
+				local function get(key)
+					local ok, value = pcall(function()
+						return item[key]
+					end)
+					return if ok then value else nil
+				end
+				local name, path, data
+				if type(item) == "string" then
+					path = item
+				else
+					for _, key in ipairs({"Name", "name", "FileName", "fileName"}) do
+						local value = get(key)
+						if type(value) == "string" and value ~= "" then
+							name = value
+							break
+						end
+					end
+					for _, key in ipairs({"Path", "path", "FullPath", "fullPath"}) do
+						local value = get(key)
+						if type(value) == "string" and value ~= "" then
+							path = value
+							break
+						end
+					end
+					for _, key in ipairs({"Read", "read", "ReadAsync", "readAsync", "ReadAll", "readAll"}) do
+						local reader = get(key)
+						if type(reader) == "function" then
+							local ok, value = pcall(reader, item)
+							if ok and type(value) == "string" then
+								data = value
+								break
+							end
+						end
+					end
+					if not data then
+						for _, key in ipairs({"Contents", "contents", "Content", "content", "Data", "data"}) do
+							local value = get(key)
+							if type(value) == "string" then
+								data = value
+								break
+							end
+						end
+					end
+				end
+				if not data and path then
+					local ok, value = pcall(readfile, path)
+					data = if ok and type(value) == "string" then value else nil
+				end
+				name = name or (path and path:match("([^/\\]+)$"))
+				return name, data
+			end
+			local function safeName(text)
+				text = text:gsub('[<>:"/\\|%?%*%c]', ""):match("^%s*(.-)%s*$")
+				return if text == "" then "song" else text
+			end
+
+			openWindow({
+				app = "lyrics", title = "Lyric Studio", width = 1040, height = 660, minWidth = 800, minHeight = 480,
+				sidebarWidth = 236, background = C.window,
+				build = function(win)
+					local sidebar, content = win.sidebar, win.content
+					local isOwner = Players.LocalPlayer and Players.LocalPlayer.UserId == MUSIC_REPO_OWNER
+					local sound = macNew("Sound", {Name = "coolui_lyricstudio", Volume = 0.8, Parent = SoundService})
+					local state = {song = nil, doc = nil, dirty = false, heard = nil, before = nil, selected = nil, follow = true}
+					table.insert(win.cleanup, function()
+						sound:Destroy()
+					end)
+
+					local function chip(parent, text, props, primary)
+						props = props or {}
+						props.BackgroundTransparency = 0
+						props.BackgroundColor3 = if primary then C.accent else C.line
+						props.Size = props.Size or UDim2.fromOffset(math.max(64, #text * 7 + 26), 30)
+						local button = macButton(parent, props)
+						if not primary then
+							button.BackgroundTransparency = 0.92
+						end
+						macCorner(button, 8)
+						local label = macLabel(button, text, 13, Enum.FontWeight.Medium, if primary then Color3.new(1, 1, 1) else C.ink, {
+							Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = (props.ZIndex or 3) + 1,
+						})
+						return button, label
+					end
+					local function setEnabled(button, enabled)
+						button.Active = enabled
+						button.AutoButtonColor = false
+						for _, child in ipairs(button:GetChildren()) do
+							if child:IsA("TextLabel") then
+								child.TextTransparency = if enabled then 0 else 0.6
+							end
+						end
+					end
+
+					-- ---- The sidebar: songs in Music, by category ----
+					-- (below the traffic lights)
+					macLabel(sidebar, "Songs", 13, Enum.FontWeight.SemiBold, C.inkSoft, {Position = UDim2.fromOffset(14, 50), Size = UDim2.new(1, -28, 0, 18), ZIndex = 3})
+					local songList = macNew("ScrollingFrame", {
+						BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.fromOffset(0, 74), Size = UDim2.new(1, 0, 1, -156),
+						CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 4,
+						ScrollBarImageColor3 = C.inkSoft, ZIndex = 3, Parent = sidebar,
+					})
+					macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2), Parent = songList})
+					macNew("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), Parent = songList})
+					local openButton = chip(sidebar, "Open File…", {Position = UDim2.new(0, 10, 1, -76), Size = UDim2.new(1, -20, 0, 32), ZIndex = 3}, true)
+					local reloadButton = chip(sidebar, "Reload Songs", {Position = UDim2.new(0, 10, 1, -40), Size = UDim2.new(1, -20, 0, 30), ZIndex = 3})
+
+					-- ---- The header: cover, title, buttons ----
+					local cover = macNew("Frame", {BackgroundColor3 = C.line, BackgroundTransparency = 0.9, Position = UDim2.fromOffset(16, 12), Size = UDim2.fromOffset(64, 64), ZIndex = 3, Parent = content})
+					macCorner(cover, 10)
+					macImage(cover, I.music, 26, C.inkSoft, {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 4})
+					local coverImage = macNew("ImageLabel", {BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Crop, Size = UDim2.fromScale(1, 1), Visible = false, ZIndex = 5, Parent = cover})
+					macCorner(coverImage, 10)
+					local titleLabel = macLabel(content, "Lyric Studio", 18, Enum.FontWeight.Bold, C.ink, {
+						Position = UDim2.fromOffset(94, 14), Size = UDim2.new(1, -94 - 420, 0, 24), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
+					})
+					local artistLabel = macLabel(content, "", 13, Enum.FontWeight.Regular, C.inkSoft, {
+						Position = UDim2.fromOffset(94, 38), Size = UDim2.new(1, -94 - 420, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
+					})
+					local statusLabel = macLabel(content, "", 12, Enum.FontWeight.Regular, C.inkSoft, {
+						Position = UDim2.fromOffset(94, 58), Size = UDim2.new(1, -110, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
+					})
+					local actions = macNew("Frame", {BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 16), Size = UDim2.fromOffset(420, 30), ZIndex = 3, Parent = content})
+					macNew("UIListLayout", {
+						FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right,
+						SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8), Parent = actions,
+					})
+					local syncButton = chip(actions, "Auto-Sync", {LayoutOrder = 1, ZIndex = 3})
+					local cleanButton = chip(actions, "✨ Clean Up", {LayoutOrder = 2, ZIndex = 3})
+					local saveButton = chip(actions, "Save", {LayoutOrder = 3, ZIndex = 3}, true)
+					local uploadButton = chip(actions, "Upload", {LayoutOrder = 4, ZIndex = 3, Visible = isOwner})
+
+					-- ---- Playing it ----
+					local playerBar = macNew("Frame", {BackgroundTransparency = 1, Position = UDim2.fromOffset(16, 88), Size = UDim2.new(1, -32, 0, 34), ZIndex = 3, Parent = content})
+					local playButton = macButton(playerBar, {Size = UDim2.fromOffset(34, 34), BackgroundTransparency = 0, BackgroundColor3 = C.accent, ZIndex = 3})
+					macCorner(playButton, UDim.new(1, 0))
+					local playIcon = macImage(playButton, I.play, 16, Color3.new(1, 1, 1), {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.53, 0.5), ZIndex = 4})
+					local timeLabel = macLabel(playerBar, "0:00.00 / 0:00", 13, Enum.FontWeight.Medium, C.inkSoft, {Position = UDim2.fromOffset(46, 0), Size = UDim2.fromOffset(130, 34), ZIndex = 3})
+					local seekBar = macButton(playerBar, {Position = UDim2.new(0, 184, 0.5, -8), Size = UDim2.new(1, -184 - 96, 0, 16), ZIndex = 3})
+					local track = macNew("Frame", {BackgroundColor3 = C.track, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 4), ZIndex = 3, Parent = seekBar})
+					macCorner(track, UDim.new(1, 0))
+					local fill = macNew("Frame", {BackgroundColor3 = C.accent, BorderSizePixel = 0, Size = UDim2.fromScale(0, 1), ZIndex = 4, Parent = track})
+					macCorner(fill, UDim.new(1, 0))
+					local followButton, followLabel = chip(playerBar, "Follow ✓", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 2), Size = UDim2.fromOffset(84, 30), ZIndex = 3})
+
+					-- ---- The lines ----
+					local list = macNew("ScrollingFrame", {
+						BackgroundColor3 = C.surface, BorderSizePixel = 0, Position = UDim2.fromOffset(16, 132), Size = UDim2.new(1, -32, 1, -132 - 56),
+						CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 5,
+						ScrollBarImageColor3 = C.inkSoft, ZIndex = 3, Parent = content,
+					})
+					macCorner(list, 10)
+					macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Parent = list})
+					macNew("UIPadding", {PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4), Parent = list})
+					local emptyLabel = macLabel(content, "Pick a song on the left, or press Open File… to bring one in from your PC.", 14, Enum.FontWeight.Regular, C.inkSoft, {
+						AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 40), Size = UDim2.new(1, -80, 0, 60),
+						TextXAlignment = Enum.TextXAlignment.Center, TextWrapped = true, ZIndex = 4,
+					})
+
+					-- ---- Tools under the lines ----
+					local tools = macNew("Frame", {BackgroundTransparency = 1, Position = UDim2.new(0, 16, 1, -46), Size = UDim2.new(1, -32, 0, 34), ZIndex = 3, Parent = content})
+					macNew("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8), VerticalAlignment = Enum.VerticalAlignment.Center, Parent = tools})
+					local addButton = chip(tools, "+ Line", {LayoutOrder = 1, ZIndex = 3})
+					local earlierButton = chip(tools, "− 0.1 s", {LayoutOrder = 2, ZIndex = 3})
+					local laterButton = chip(tools, "+ 0.1 s", {LayoutOrder = 3, ZIndex = 3})
+					local stampButton = chip(tools, "Start Here", {LayoutOrder = 4, ZIndex = 3})
+					local undoButton = chip(tools, "Undo Clean Up", {LayoutOrder = 5, ZIndex = 3, Visible = false})
+					macLabel(tools, "Click a time to jump there. Start Here sets the chosen line to start where the song is.", 12, Enum.FontWeight.Regular, C.inkSoft, {
+						Size = UDim2.new(1, -520, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 9, ZIndex = 3,
+					})
+
+					local function setStatus(text)
+						statusLabel.Text = text or ""
+					end
+					local function markDirty()
+						state.dirty = true
+						saveButton:FindFirstChildOfClass("TextLabel").Text = "Save •"
+					end
+					local function markSaved()
+						state.dirty = false
+						saveButton:FindFirstChildOfClass("TextLabel").Text = "Save"
+					end
+
+					-- ---- Rows ----
+					local rows = {}
+					local rebuildRows
+					local function paintRows(current)
+						for index, row in pairs(rows) do
+							local chosen = state.selected == index
+							row.frame.BackgroundTransparency = if index == current then 0.88 elseif chosen then 0.93 else 1
+							row.frame.BackgroundColor3 = if index == current then C.accent else C.line
+							row.time.TextColor3 = if index == current then C.accent else C.inkSoft
+						end
+					end
+					local function select(index)
+						state.selected = index
+						paintRows(state.current)
+					end
+					function rebuildRows()
+						for _, row in pairs(rows) do
+							row.frame:Destroy()
+						end
+						table.clear(rows)
+						local doc = state.doc
+						emptyLabel.Visible = doc == nil or #doc.Lyrics == 0
+						if doc and #doc.Lyrics == 0 then
+							emptyLabel.Text = "No lyrics yet. Press Auto-Sync to make them, or + Line to type them in while it plays."
+						elseif not doc then
+							emptyLabel.Text = "Pick a song on the left, or press Open File… to bring one in from your PC."
+						end
+						if not doc then
+							return
+						end
+						for index, entry in ipairs(doc.Lyrics) do
+							if entry.Id ~= "CERTIFICATION" then
+								local frame = macNew("Frame", {BackgroundColor3 = C.line, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 34), LayoutOrder = index, ZIndex = 4, Parent = list})
+								local timeButton = macButton(frame, {Position = UDim2.fromOffset(8, 0), Size = UDim2.fromOffset(78, 34), ZIndex = 5})
+								local time = macLabel(timeButton, timeText(tonumber(entry.TimeStart)), 13, Enum.FontWeight.Medium, C.inkSoft, {Size = UDim2.fromScale(1, 1), ZIndex = 6})
+								timeButton.MouseButton1Click:Connect(function()
+									select(index)
+									sound.TimePosition = tonumber(entry.TimeStart) or 0
+								end)
+								if entry.Line:match("%S") then
+									local box = macNew("TextBox", {
+										BackgroundTransparency = 1, ClearTextOnFocus = false, Text = entry.Line, TextColor3 = C.ink, PlaceholderText = "(a line)",
+										PlaceholderColor3 = C.inkSoft, FontFace = macFont(Enum.FontWeight.Regular), TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+										TextTruncate = Enum.TextTruncate.AtEnd, Position = UDim2.fromOffset(92, 0), Size = UDim2.new(1, -92 - 40, 1, 0), ZIndex = 5, Parent = frame,
+									})
+									box.Focused:Connect(function()
+										select(index)
+									end)
+									box.FocusLost:Connect(function()
+										local text = box.Text:match("^%s*(.-)%s*$")
+										if text ~= entry.Line then
+											entry.Line = if text == "" then entry.Line else text
+											box.Text = entry.Line
+											markDirty()
+										end
+									end)
+								else
+									macLabel(frame, "♪  instrumental", 13, Enum.FontWeight.Regular, C.inkSoft, {Position = UDim2.fromOffset(92, 0), Size = UDim2.new(1, -132, 1, 0), ZIndex = 5})
+								end
+								local remove = macButton(frame, {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(26, 26), ZIndex = 5})
+								macImage(remove, I.close, 14, C.inkSoft, {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 6})
+								remove.MouseButton1Click:Connect(function()
+									local previous = doc.Lyrics[index - 1]
+									table.remove(doc.Lyrics, index)
+									-- (the line before now holds until the one after)
+									local nextEntry = doc.Lyrics[index]
+									if previous and nextEntry then
+										previous.TimeEnd = nextEntry.TimeStart
+									end
+									state.selected = nil
+									markDirty()
+									rebuildRows()
+								end)
+								rows[index] = {frame = frame, time = time}
+							end
+						end
+						paintRows(state.current)
+					end
+					-- A line's start: kept between its neighbours, and the line before
+					-- held until it
+					local function setStart(index, seconds)
+						local entries = state.doc and state.doc.Lyrics
+						local entry = entries and entries[index]
+						if not entry then
+							return
+						end
+						local previous, nextEntry = entries[index - 1], entries[index + 1]
+						local low = if previous then (tonumber(previous.TimeStart) or 0) + 0.05 else 0
+						local high = if nextEntry and nextEntry.Id ~= "CERTIFICATION" then (tonumber(nextEntry.TimeStart) or math.huge) - 0.05 else math.huge
+						local start = round3(math.clamp(seconds, low, math.max(low, high)))
+						local oldStart = tonumber(entry.TimeStart) or 0
+						entry.TimeStart = start
+						if previous and ((tonumber(previous.TimeEnd) or 0) > start or math.abs((tonumber(previous.TimeEnd) or 0) - oldStart) < 0.01) then
+							previous.TimeEnd = start
+						end
+						if (tonumber(entry.TimeEnd) or 0) <= start then
+							entry.TimeEnd = if nextEntry then nextEntry.TimeStart else start + 3
+						end
+						if rows[index] then
+							rows[index].time.Text = timeText(start)
+						end
+						markDirty()
+					end
+
+					-- ---- Sheets (a panel over the window for each step) ----
+					local sheet = nil
+					local function closeSheet()
+						if sheet then
+							sheet:Destroy()
+							sheet = nil
+						end
+					end
+					local function openSheet(title, text)
+						closeSheet()
+						local shade = macButton(content, {BackgroundTransparency = 0.45, BackgroundColor3 = Color3.new(0, 0, 0), Size = UDim2.fromScale(1, 1), ZIndex = 20})
+						sheet = shade
+						local panel = macNew("Frame", {
+							BackgroundColor3 = C.window, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+							Size = UDim2.fromOffset(480, 0), AutomaticSize = Enum.AutomaticSize.Y, ZIndex = 21, Parent = shade,
+						})
+						macCorner(panel, 14)
+						macStroke(panel, C.line, 0.85, 1)
+						macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 10), Parent = panel})
+						macNew("UIPadding", {PaddingLeft = UDim.new(0, 20), PaddingRight = UDim.new(0, 20), PaddingTop = UDim.new(0, 18), PaddingBottom = UDim.new(0, 18), Parent = panel})
+						macLabel(panel, title, 17, Enum.FontWeight.Bold, C.ink, {Size = UDim2.new(1, 0, 0, 22), LayoutOrder = 1, ZIndex = 22})
+						if text then
+							macLabel(panel, text, 13, Enum.FontWeight.Regular, C.inkSoft, {
+								Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = 2, ZIndex = 22,
+							})
+						end
+						return panel
+					end
+					local function sheetField(panel, placeholder, order, height)
+						local box = macNew("TextBox", {
+							BackgroundColor3 = C.line, BackgroundTransparency = 0.93, ClearTextOnFocus = false, Text = "", PlaceholderText = placeholder,
+							PlaceholderColor3 = C.inkSoft, TextColor3 = C.ink, FontFace = macFont(Enum.FontWeight.Regular), TextSize = 14,
+							TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = if height then Enum.TextYAlignment.Top else Enum.TextYAlignment.Center,
+							MultiLine = height ~= nil, TextWrapped = height ~= nil, ClipsDescendants = true,
+							Size = UDim2.new(1, 0, 0, height or 34), LayoutOrder = order, ZIndex = 22, Parent = panel,
+						})
+						macCorner(box, 8)
+						macNew("UIPadding", {PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, if height then 8 else 0), Parent = box})
+						return box
+					end
+					local function sheetButtons(panel, order, okText)
+						local row = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 32), LayoutOrder = order, ZIndex = 22, Parent = panel})
+						macNew("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right, SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8), Parent = row})
+						local cancel = chip(row, "Cancel", {LayoutOrder = 1, ZIndex = 22})
+						local ok = chip(row, okText, {LayoutOrder = 2, ZIndex = 22}, true)
+						cancel.MouseButton1Click:Connect(closeSheet)
+						return ok, cancel
+					end
+					local function sheetStatus(panel, order)
+						return macLabel(panel, "", 13, Enum.FontWeight.Medium, C.ink, {
+							Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = order, ZIndex = 22,
+						})
+					end
+					-- A key's row: masked when there's one, a field to paste it otherwise
+					local function keyRow(panel, store, order, placeholder)
+						local holder = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 34), LayoutOrder = order, ZIndex = 22, Parent = panel})
+						local shown = macLabel(holder, "", 13, Enum.FontWeight.Regular, C.inkSoft, {Size = UDim2.new(1, -90, 1, 0), ZIndex = 22})
+						local box = sheetField(holder, placeholder, 1)
+						box.Size = UDim2.new(1, -90, 1, 0)
+						local change = chip(holder, "Change", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 2), Size = UDim2.fromOffset(80, 30), ZIndex = 22})
+						local function paint()
+							local value = store.read()
+							shown.Text = if value then "Key: " .. masked(value) else ""
+							shown.Visible = value ~= nil
+							box.Visible = value == nil
+							change.Visible = value ~= nil
+						end
+						box.FocusLost:Connect(function()
+							local value = box.Text:match("^%s*(.-)%s*$")
+							box.Text = ""
+							if value ~= "" then
+								store.save(value)
+							end
+							paint()
+						end)
+						change.MouseButton1Click:Connect(function()
+							shown.Visible, change.Visible, box.Visible = false, false, true
+							box:CaptureFocus()
+						end)
+						paint()
+					end
+
+					-- ---- Songs ----
+					local function songsByCategory()
+						local root = readLibrary()
+						local groups = {}
+						local function walk(node, label)
+							if #node.songs > 0 then
+								table.insert(groups, {title = label, node = node})
+							end
+							for _, child in ipairs(node.children) do
+								walk(child, if node == root then child.title else label .. " › " .. child.title)
+							end
+						end
+						walk(root, "Music")
+						return groups
+					end
+					local function lyricsFileFor(song)
+						if song.lyrics and macExtension(song.lyrics) == "json" then
+							return song.lyrics
+						end
+						return song.path:gsub("%.%w+$", "") .. ".lyrics.json"
+					end
+					local function loadDocument(song)
+						if song.lyrics then
+							if macExtension(song.lyrics) == "json" then
+								local ok, raw = pcall(readfile, song.lyrics)
+								local doc = ok and decode(raw)
+								if type(doc) == "table" and type(doc.Lyrics) == "table" then
+									for _, entry in ipairs(doc.Lyrics) do
+										entry.Line = tostring(entry.Line or "")
+										entry.TimeStart = tonumber(entry.TimeStart) or 0
+										entry.TimeEnd = tonumber(entry.TimeEnd) or entry.TimeStart
+									end
+									return doc
+								end
+							end
+							local lyrics = readLyrics(song.lyrics)
+							if lyrics then
+								local lines = {}
+								for _, line in ipairs(lyrics.lines) do
+									if line.start and line.text ~= "" then
+										table.insert(lines, {text = line.text, start = line.start, finish = line.finish or line.start + 3})
+									end
+								end
+								if #lines > 0 then
+									return buildDocument(lines, nil)
+								end
+							end
+						end
+						return {SoundId = 0, Lyrics = {}, Unsynced = false}
+					end
+					local songRows = {}
+					local function paintSongs()
+						for path, row in pairs(songRows) do
+							row.BackgroundTransparency = if state.song and state.song.path == path then 0.85 else 1
+						end
+					end
+					local function openSong(song)
+						if state.dirty and state.song and state.song.path ~= song.path then
+							setStatus("You have unsaved changes: Save first, or pick the song again to drop them.")
+							state.dirty = false
+							return
+						end
+						sound:Stop()
+						state.song, state.doc, state.heard, state.before, state.selected = song, loadDocument(song), nil, nil, nil
+						undoButton.Visible = false
+						markSaved()
+						titleLabel.Text = song.title
+						artistLabel.Text = if song.artist and song.artist ~= "" then song.artist .. "  ·  " .. song.category.title else song.category.title
+						local count = 0
+						for _, entry in ipairs(state.doc.Lyrics) do
+							if isLyric(entry) then
+								count += 1
+							end
+						end
+						setStatus(if count > 0 then count .. " lyric lines" else "No lyrics yet")
+						coverImage.Visible = false
+						local picture = song.image or song.category.image
+						if picture ~= nil then
+							showImage(coverImage, picture, if song.image ~= nil then song.category.path else song.category.path)
+						end
+						local okAsset, asset = pcall(getcustomasset, song.path)
+						sound.SoundId = if okAsset then asset else ""
+						sound.TimePosition = 0
+						paintSongs()
+						rebuildRows()
+					end
+					local function fillSongs(selectPath)
+						for _, child in ipairs(songList:GetChildren()) do
+							if child:IsA("GuiObject") then
+								child:Destroy()
+							end
+						end
+						table.clear(songRows)
+						local order = 0
+						local found = nil
+						for _, group in ipairs(songsByCategory()) do
+							order += 1
+							macLabel(songList, group.title, 12, Enum.FontWeight.SemiBold, C.inkSoft, {Size = UDim2.new(1, 0, 0, 24), LayoutOrder = order, ZIndex = 4, TextTruncate = Enum.TextTruncate.AtEnd})
+							for _, song in ipairs(group.node.songs) do
+								order += 1
+								local row = macButton(songList, {Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, BackgroundColor3 = C.accent, LayoutOrder = order, ZIndex = 4})
+								macCorner(row, 7)
+								macLabel(row, song.title, 13, Enum.FontWeight.Regular, C.ink, {Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -34, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 5})
+								if song.lyrics then
+									macImage(row, I.check, 13, C.inkSoft, {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), ZIndex = 5})
+								end
+								row.MouseButton1Click:Connect(function()
+									openSong(song)
+								end)
+								songRows[song.path] = row
+								if selectPath and song.path:lower() == selectPath:lower() then
+									found = song
+								end
+							end
+						end
+						paintSongs()
+						return found
+					end
+					fillSongs()
+					reloadButton.MouseButton1Click:Connect(function()
+						fillSongs()
+					end)
+
+					-- ---- Playing, and following the line being sung ----
+					local function setPlaying(playing)
+						if playing then
+							for _, other in ipairs(SoundService:GetChildren()) do
+								if other:IsA("Sound") and other.Name == "coolui_mac_music" and other.IsPlaying then
+									other:Pause()
+								end
+							end
+							if sound.TimePosition > 0 then
+								sound:Resume()
+							else
+								sound:Play()
+							end
+						else
+							sound:Pause()
+						end
+					end
+					playButton.MouseButton1Click:Connect(function()
+						if state.song then
+							setPlaying(not sound.IsPlaying)
+						end
+					end)
+					seekBar.MouseButton1Down:Connect(function(x)
+						if sound.TimeLength > 0 then
+							sound.TimePosition = math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1) * sound.TimeLength
+						end
+					end)
+					followButton.MouseButton1Click:Connect(function()
+						state.follow = not state.follow
+						followLabel.Text = if state.follow then "Follow ✓" else "Follow"
+					end)
+					table.insert(win.cleanup, RunService.Heartbeat:Connect(function()
+						local now = sound.TimePosition
+						playIcon.Image = if sound.IsPlaying then I.pause else I.play
+						timeLabel.Text = timeText(now) .. " / " .. clockText(sound.TimeLength)
+						fill.Size = UDim2.fromScale(if sound.TimeLength > 0 then now / sound.TimeLength else 0, 1)
+						local doc = state.doc
+						if not doc then
+							return
+						end
+						local current = nil
+						for index, entry in ipairs(doc.Lyrics) do
+							if entry.Id ~= "CERTIFICATION" and (tonumber(entry.TimeStart) or 0) <= now then
+								current = index
+							end
+						end
+						if current ~= state.current then
+							state.current = current
+							paintRows(current)
+							local row = current and rows[current]
+							if row and state.follow and sound.IsPlaying then
+								local top = row.frame.AbsolutePosition.Y - list.AbsolutePosition.Y + list.CanvasPosition.Y
+								local target = math.max(0, top - list.AbsoluteSize.Y * 0.35)
+								TweenService:Create(list, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {CanvasPosition = Vector2.new(0, target)}):Play()
+							end
+						end
+					end))
+
+					-- ---- Editing tools ----
+					addButton.MouseButton1Click:Connect(function()
+						if not state.doc then
+							return
+						end
+						local entries = state.doc.Lyrics
+						local at = sound.TimePosition
+						local place = 1
+						for index, entry in ipairs(entries) do
+							if entry.Id ~= "CERTIFICATION" and (tonumber(entry.TimeStart) or 0) <= at then
+								place = index + 1
+							end
+						end
+						local nextEntry = entries[place]
+						local entry = {
+							RightAligned = false, Line = "New line", Id = "L0", TimeStart = round3(at),
+							TimeEnd = round3(if nextEntry then nextEntry.TimeStart else at + 3), Adlibs = {},
+						}
+						local previous = entries[place - 1]
+						if previous and (tonumber(previous.TimeEnd) or 0) > entry.TimeStart then
+							previous.TimeEnd = entry.TimeStart
+						end
+						table.insert(entries, place, entry)
+						state.selected = place
+						markDirty()
+						rebuildRows()
+					end)
+					earlierButton.MouseButton1Click:Connect(function()
+						local entry = state.doc and state.selected and state.doc.Lyrics[state.selected]
+						if entry then
+							setStart(state.selected, (tonumber(entry.TimeStart) or 0) - 0.1)
+						end
+					end)
+					laterButton.MouseButton1Click:Connect(function()
+						local entry = state.doc and state.selected and state.doc.Lyrics[state.selected]
+						if entry then
+							setStart(state.selected, (tonumber(entry.TimeStart) or 0) + 0.1)
+						end
+					end)
+					stampButton.MouseButton1Click:Connect(function()
+						if state.doc and state.selected then
+							setStart(state.selected, sound.TimePosition)
+						end
+					end)
+					undoButton.MouseButton1Click:Connect(function()
+						if state.before then
+							state.doc, state.before = state.before, nil
+							undoButton.Visible = false
+							markDirty()
+							rebuildRows()
+							setStatus("Back to the lyrics from before Clean Up.")
+						end
+					end)
+
+					-- ---- Save ----
+					local function save()
+						local song, doc = state.song, state.doc
+						if not song or not doc then
+							return false
+						end
+						renumber(doc)
+						local path = lyricsFileFor(song)
+						local ok, problem = pcall(writefile, path, HttpService:JSONEncode(doc))
+						if not ok then
+							setStatus("Couldn't save: " .. tostring(problem))
+							return false
+						end
+						song.lyrics = path
+						markSaved()
+						setStatus("Saved next to the song. Music shows these lyrics now.")
+						return true
+					end
+					saveButton.MouseButton1Click:Connect(save)
+
+					-- ---- Auto-Sync ----
+					syncButton.MouseButton1Click:Connect(function()
+						local song = state.song
+						if not song then
+							setStatus("Pick a song first.")
+							return
+						end
+						local has = false
+						for _, entry in ipairs(state.doc.Lyrics) do
+							has = has or isLyric(entry)
+						end
+						local panel = openSheet("Auto-Sync", "Whisper can't run inside Roblox, so this sends the song to Groq's Whisper, which writes and times the lyrics. It's free: make a key at console.groq.com (API Keys) and paste it here."
+							.. (if has then " The lines below get replaced." else ""))
+						keyRow(panel, groqKey, 3, "Paste your Groq key (gsk_…)")
+						local status = sheetStatus(panel, 4)
+						local go = sheetButtons(panel, 5, "Sync")
+						local busy = false
+						go.MouseButton1Click:Connect(function()
+							local key = groqKey.read()
+							if busy then
+								return
+							elseif not key then
+								status.Text = "Paste a Groq key first."
+								return
+							end
+							busy = true
+							status.Text = "Listening… (about half a minute)"
+							task.spawn(function()
+								local words, problem = groqWords(key, song.path)
+								busy = false
+								if state.song ~= song then
+									return
+								end
+								if not words then
+									status.Text = problem
+									return
+								end
+								state.before = nil
+								undoButton.Visible = false
+								state.heard = words
+								state.doc = buildDocument(groupWords(words), state.doc)
+								markDirty()
+								rebuildRows()
+								closeSheet()
+								local count = 0
+								for _, entry in ipairs(state.doc.Lyrics) do
+									if isLyric(entry) then
+										count += 1
+									end
+								end
+								setStatus(string.format("Synced %d lines from %d words. ✨ Clean Up can fix the line breaks.", count, #words))
+							end)
+						end)
+					end)
+
+					-- ---- Clean Up ----
+					cleanButton.MouseButton1Click:Connect(function()
+						local song, doc = state.song, state.doc
+						local has = false
+						for _, entry in ipairs(doc and doc.Lyrics or {}) do
+							has = has or isLyric(entry)
+						end
+						if not song or not has then
+							setStatus("Auto-Sync or type some lines first.")
+							return
+						end
+						local key = macClaudeKey.read()
+						local panel = openSheet("Clean Up with Claude", "Claude Sonnet 5.5 puts each sung phrase on its own line and fixes misheard words. The timing stays Whisper's. It's billed to your Anthropic account (a few cents a song)."
+							.. (if key then "" else " It uses your Claude key from System Settings > Ask, and there isn't one yet."))
+						local note = sheetField(panel, "Anything else to fix? (optional) Like: the singer says Farex, not Phyrex", 3, 80)
+						local status = sheetStatus(panel, 4)
+						local go, cancel = sheetButtons(panel, 5, if key then "Clean Up" else "Open Settings")
+						local busy = false
+						go.MouseButton1Click:Connect(function()
+							if busy then
+								return
+							end
+							if not key then
+								closeSheet()
+								openApp("settings", {pane = "Ask"})
+								return
+							end
+							busy = true
+							setEnabled(go, false)
+							status.Text = "Cleaning up… (usually under a minute)"
+							local before = HttpService:JSONDecode(HttpService:JSONEncode(doc))
+							task.spawn(function()
+								local cleaned, notes = cleanUp(key, before, state.heard, note.Text, song)
+								busy = false
+								if state.song ~= song then
+									return
+								end
+								if not cleaned then
+									status.Text = notes
+									setEnabled(go, true)
+									return
+								end
+								local old, new = 0, 0
+								for _, entry in ipairs(before.Lyrics) do
+									old += if isLyric(entry) then 1 else 0
+								end
+								for _, entry in ipairs(cleaned.Lyrics) do
+									new += if isLyric(entry) then 1 else 0
+								end
+								state.before, state.doc = before, cleaned
+								undoButton.Visible = true
+								markDirty()
+								rebuildRows()
+								closeSheet()
+								setStatus(string.format("Cleaned up: %d lines became %d. %s", old, new, notes))
+							end)
+						end)
+						cancel.MouseButton1Click:Connect(closeSheet)
+						note:CaptureFocus()
+					end)
+
+					-- ---- Upload (the repo's owner) ----
+					uploadButton.MouseButton1Click:Connect(function()
+						local song = state.song
+						if not isOwner or not song then
+							return
+						end
+						local relative = song.category.path:sub(#MUSIC_FOLDER + 2)
+						local folder = "music/" .. (if relative ~= "" then relative .. "/" else "")
+						local panel = openSheet("Upload to GitHub", string.format(
+							"Puts this song, its lyrics and its cover in %s/%s and adds it to that category's info.json. Everyone gets it the next time macOS starts. It needs a GitHub token that can write to the repo (a fine-grained token with Contents: Read and write on %s), kept in coolui_assets.",
+							ASSET_REPO, folder, ASSET_REPO))
+						keyRow(panel, githubToken, 3, "Paste your GitHub token (github_pat_…)")
+						local status = sheetStatus(panel, 4)
+						local go = sheetButtons(panel, 5, "Upload")
+						local busy = false
+						go.MouseButton1Click:Connect(function()
+							local token = githubToken.read()
+							if busy then
+								return
+							elseif not token then
+								status.Text = "Paste a GitHub token first."
+								return
+							elseif relative == "" then
+								status.Text = "Songs have to be in a category to go in the repo."
+								return
+							end
+							if state.dirty and not save() then
+								status.Text = "Couldn't save the lyrics first."
+								return
+							end
+							busy = true
+							setEnabled(go, false)
+							task.spawn(function()
+								local files = {}
+								local function add(path, repoPath)
+									local ok, data = pcall(readfile, path)
+									if ok and type(data) == "string" then
+										table.insert(files, {path = repoPath, data = data})
+									end
+								end
+								add(song.path, folder .. song.file)
+								local lyricsPath = lyricsFileFor(song)
+								if fileExists(lyricsPath) then
+									add(lyricsPath, folder .. lyricsPath:match("([^/]+)$"))
+								end
+								if type(song.image) == "string" and not song.image:match("^%a+://") and not song.image:match("^%d+$") then
+									local picture = song.category.path .. "/" .. song.image:gsub("^%./", "")
+									if fileExists(picture) then
+										add(picture, folder .. song.image:gsub("^%./", ""))
+									end
+								end
+								-- info.json: the repo's own, with this song added if it isn't there
+								local infoText = nil
+								local escaped = folder:gsub("[^%w%-%._~/]", function(character)
+									return string.format("%%%02X", string.byte(character))
+								end)
+								local okInfo, remote = pcall(game.HttpGet, game, ("https://raw.githubusercontent.com/%s/%s/%sinfo.json?t=%d"):format(ASSET_REPO, ASSET_BRANCH, escaped, os.time()))
+								if okInfo and type(remote) == "string" and remote:match("^%s*{") then
+									infoText = remote
+								else
+									local okLocal, localInfo = pcall(readfile, song.category.path .. "/info.json")
+									infoText = if okLocal and type(localInfo) == "string" and localInfo:match("^%s*{") then localInfo
+										else '{\n  "title": ' .. quoted(song.category.title) .. ',\n  "songs": {}\n}\n'
+								end
+								local merged, mergeProblem = withSong(infoText, song.file, song.title, song.artist or "")
+								if merged then
+									table.insert(files, {path = folder .. "info.json", data = merged})
+								end
+								local commit, problem = upload(token, files, string.format("Add “%s” to %s (Lyric Studio on macOS)", song.title, relative), function(text)
+									status.Text = text
+								end)
+								busy = false
+								setEnabled(go, true)
+								if not commit then
+									status.Text = "Didn't upload: " .. tostring(problem)
+								elseif commit == "" then
+									status.Text = "GitHub already has all of it."
+								else
+									status.Text = "Uploaded (" .. commit .. "). Everyone gets it at their next start, once GitHub's Music index check has run."
+										.. (if mergeProblem then " info.json wasn't changed: " .. mergeProblem .. "." else "")
+								end
+							end)
+						end)
+					end)
+
+					-- ---- Open File… ----
+					openButton.MouseButton1Click:Connect(function()
+						if type(openfiledialog) ~= "function" then
+							setStatus("This executor has no file picker. Put songs in coolui_music with Finder instead.")
+							return
+						end
+						local okPick, picked = pcall(openfiledialog)
+						if not okPick then
+							setStatus("The file picker didn't open: " .. tostring(picked))
+							return
+						elseif not picked then
+							return
+						end
+						local name, data = readPicked(picked)
+						if not name or not data then
+							-- (says what the picker gave back, to make reading it work)
+							local keys = {}
+							if type(picked) == "table" then
+								for key in pairs(picked) do
+									table.insert(keys, tostring(key))
+								end
+							end
+							setStatus(string.format("That file couldn't be read (the picker gave %s %s%s).", typeof(picked), tostring(picked):sub(1, 60),
+								if #keys > 0 then ": " .. table.concat(keys, ", ") else ""))
+							return
+						end
+						local extension = macExtension(name)
+						if not MAC_AUDIO_EXTENSIONS[extension] then
+							setStatus("Music plays mp3, ogg and wav files, not ." .. extension .. ".")
+							return
+						end
+						local bare = name:gsub("%.%w+$", "")
+						local category = if state.song then state.song.category.path:sub(#MUSIC_FOLDER + 2) else ""
+						local panel = openSheet("Add a Song", string.format("%s (%.1f MB) goes into Music, in the category you type (lofi, or lofi/chill for one inside it).", name, #data / 1048576))
+						local categoryBox = sheetField(panel, "Category", 3)
+						categoryBox.Text = if category ~= "" then category else "imported"
+						local titleBox = sheetField(panel, "Title", 4)
+						titleBox.Text = bare
+						local artistBox = sheetField(panel, "Artist", 5)
+						local status = sheetStatus(panel, 6)
+						local go = sheetButtons(panel, 7, "Add")
+						go.MouseButton1Click:Connect(function()
+							local parts = {}
+							for part in categoryBox.Text:gsub("\\", "/"):gmatch("[^/]+") do
+								local clean = safeName(part):lower()
+								table.insert(parts, clean)
+							end
+							if #parts == 0 then
+								status.Text = "Type a category."
+								return
+							end
+							local title = titleBox.Text:match("^%s*(.-)%s*$")
+							title = if title ~= "" then title else bare
+							local artist = artistBox.Text:match("^%s*(.-)%s*$")
+							local folder = MUSIC_FOLDER
+							local ok, problem = pcall(function()
+								if not isfolder(folder) then
+									makefolder(folder)
+								end
+								for _, part in ipairs(parts) do
+									folder ..= "/" .. part
+									if not isfolder(folder) then
+										makefolder(folder)
+									end
+								end
+								local file = safeName(title) .. "." .. extension
+								writefile(folder .. "/" .. file, data)
+								local infoPath = folder .. "/info.json"
+								local infoText = if fileExists(infoPath) then readfile(infoPath)
+									else '{\n  "title": ' .. quoted((parts[#parts]:gsub("^%l", string.upper))) .. ',\n  "description": "",\n  "songs": {}\n}\n'
+								local merged = withSong(infoText, file, title, artist)
+								if merged then
+									writefile(infoPath, merged)
+								end
+								folder ..= "/" .. file
+							end)
+							if not ok then
+								status.Text = "Couldn't add it: " .. tostring(problem)
+								return
+							end
+							closeSheet()
+							local song = fillSongs(folder)
+							if song then
+								openSong(song)
+							end
+							setStatus("Added to Music. Press Auto-Sync to make its lyrics.")
+						end)
+					end)
+
+					function win.handle(request)
+						if request and request.path then
+							local song = fillSongs(request.path)
+							if song then
+								openSong(song)
+							end
+						end
+					end
+					if args.path then
+						win.handle(args)
+					end
+					rebuildRows()
+				end,
+			})
+		end
 	end
 
 	-- ---------- YouTube ----------
@@ -13099,6 +14559,7 @@ local function createMacDesktop(session)
 			finder = "files folders workspace", notes = "text write", music = "songs mp3 audio",
 			terminal = "console shell command luau", settings = "preferences system", youtube = "video videos shorts live stream watch", timer = "clock stopwatch countdown alarm",
 			chat = "messages roblox whisper talk",
+			lyrics = "lyric studio lyrics sync karaoke words clean up",
 		}
 		for _, app in ipairs(MAC_APPS) do
 			table.insert(spotlightItems, {title = app.name, kind = "Application", keywords = appWords[app.id], tile = app, action = function()
