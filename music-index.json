@@ -1,8 +1,13 @@
 {
  "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
- "version": "7485ddd50ad5ef7529c4c432b078380ffb68433d",
- "commit": "6ec23f98ab3891880352afa18d3eb80d86da0d59",
+ "version": "b1b0eb56b22ceb131fc3273013c984fd4f65deb1",
+ "commit": "fcde4f82cbb8f52b429c2b7e00ec86484e456f3f",
  "files": [
+  {
+   "path": "carl_dance.jpg",
+   "sha": "f4a810e1a50fa713bbee39304985011e06092e1c",
+   "size": 95935
+  },
   {
    "path": "dance/Carl Dance.lyrics.json",
    "sha": "798843a95d47ab7cba929a5b93576d0aac33d88b",
@@ -25,8 +30,8 @@
   },
   {
    "path": "dance/info.json",
-   "sha": "1f04299e9282c8f69ebfdfa23d13d2ab12df7b59",
-   "size": 410
+   "sha": "8a7da978d80528cac18f704708e2de5ee3c561dc",
+   "size": 443
   },
   {
    "path": "dance/pull.png",
