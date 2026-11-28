@@ -1,0 +1,67 @@
+{
+ "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
+ "version": "7485ddd50ad5ef7529c4c432b078380ffb68433d",
+ "commit": "6ec23f98ab3891880352afa18d3eb80d86da0d59",
+ "files": [
+  {
+   "path": "dance/Carl Dance.lyrics.json",
+   "sha": "798843a95d47ab7cba929a5b93576d0aac33d88b",
+   "size": 1566
+  },
+  {
+   "path": "dance/carl dance.mp3",
+   "sha": "a689db6c868f5377d87915d09ff2504c4c807e87",
+   "size": 2329391
+  },
+  {
+   "path": "dance/Farex Pull My Pearl.lyrics.json",
+   "sha": "eb1dd214c74996437f2bfc9efbdc20e3a702cadd",
+   "size": 3941
+  },
+  {
+   "path": "dance/Farex Pull My Pearl.mp3",
+   "sha": "657552bf63034bbbaec718632ddc5dae6fcc9833",
+   "size": 6000045
+  },
+  {
+   "path": "dance/info.json",
+   "sha": "1f04299e9282c8f69ebfdfa23d13d2ab12df7b59",
+   "size": 410
+  },
+  {
+   "path": "dance/pull.png",
+   "sha": "70f46ef9f0f848188e5a1e14dfe6f99de970f2d1",
+   "size": 1239576
+  },
+  {
+   "path": "fun/I'm A Gummy Bear.lyrics.json",
+   "sha": "a25b10b7802e14ffd7e7aafeb9d4ededee44231d",
+   "size": 6585
+  },
+  {
+   "path": "fun/I'm A Gummy Bear.mp3",
+   "sha": "5f2c89c9c54b6a4070c770e6e0afc593890bd798",
+   "size": 7611885
+  },
+  {
+   "path": "fun/info.json",
+   "sha": "70fa53f6d160e8c79f5e220015de05d2778ff4d4",
+   "size": 405
+  },
+  {
+   "path": "fun/Tiktok Ranters Disstrack.lyrics.json",
+   "sha": "dcd31400302a98daddcbe85e6ea4deefca44306c",
+   "size": 8745
+  },
+  {
+   "path": "fun/Tiktok Ranters Disstrack.mp3",
+   "sha": "47108d6f60e254dcfc3f9e4cc270a305737c2d92",
+   "size": 6668205
+  },
+  {
+   "path": "lofi/info.json",
+   "sha": "843b7c843ad2e68eccf3470bdfa2990c01ea6d04",
+   "size": 187
+  }
+ ]
+}
