@@ -82,6 +82,35 @@ def _cover_extension(blob: bytes) -> str | None:
         return ".jpg"
     return None
 
+def prepare_cover(path, largest: int = 800) -> bytes:
+    """A picture file as a song's cover: it has to be a PNG or JPEG. With
+    Pillow installed it's also cropped to a square (Music shows covers square)
+    and shrunk to `largest` pixels, so it downloads quickly; without Pillow
+    it's used as it is."""
+    blob = Path(path).read_bytes()
+    if _cover_extension(blob) is None:
+        raise MacOSError("a cover has to be a PNG or JPEG picture")
+    try:
+        import io
+        from PIL import Image
+    except ImportError:
+        return blob
+    with Image.open(io.BytesIO(blob)) as image:
+        width, height = image.size
+        side = min(width, height)
+        if width == height and side <= largest:
+            return blob
+        left, top = (width - side) // 2, (height - side) // 2
+        square = image.crop((left, top, left + side, top + side))
+        if side > largest:
+            square = square.resize((largest, largest), Image.LANCZOS)
+        out = io.BytesIO()
+        if _cover_extension(blob) == ".png":
+            square.save(out, "PNG", optimize=True)
+        else:
+            square.convert("RGB").save(out, "JPEG", quality=88)
+        return out.getvalue()
+
 
 def add_song(root: Path, category: str, audio: Path, document: dict | None = None, *,
              title: str, artist: str = "", cover: bytes | None = None,

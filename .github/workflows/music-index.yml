@@ -1,0 +1,50 @@
+# After every change to the music folder: list it in music-index.json (what
+# macOS in Roblox reads to find new music) and check its JSON files. A broken
+# info.json or lyrics file gets a red cross on the commit, naming the line.
+name: Music index
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "music/**"
+      - ".github/scripts/music_index.py"
+      - ".github/workflows/music-index.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: music-index
+  cancel-in-progress: false
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: List the music and check its JSON
+        id: index
+        continue-on-error: true
+        run: python3 .github/scripts/music_index.py
+
+      - name: Save music-index.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add music-index.json
+          if git diff --cached --quiet; then
+            echo "music-index.json didn't change"
+            exit 0
+          fi
+          git commit -q -m "Update music-index.json"
+          # (if main moved on meanwhile, that push runs this again)
+          git push -q origin HEAD:main || echo "main has moved on; the next run updates the index"
+
+      - name: Broken JSON in music
+        if: steps.index.outcome == 'failure'
+        run: |
+          echo "A JSON file in music/ is broken; the error above says which file and line."
+          exit 1

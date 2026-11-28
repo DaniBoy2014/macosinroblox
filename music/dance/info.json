@@ -7,15 +7,12 @@
   "shuffle": false,
   "songs": {
     "carl dance.mp3": {
-      "title": "Carl Dance"
-    },
-    "Carl Dance.mp3": {
       "title": "Carl Dance",
       "artist": "GroovyDominoes52"
     },
     "Farex Pull My Pearl.mp3": {
       "title": "Farex Pull My Pearl",
-      "artist": "DrDonut"
+      "artist": "DrDonut",
       "cover": "pull.png"
     }
   }

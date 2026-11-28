@@ -135,13 +135,20 @@ and the songs (mp3, ogg or wav) and pictures inside. To add music:
 1. Put the songs in a category folder, like `music/lofi/rainy day.mp3`, or
    make a new folder with its own `info.json` for a new category (folders
    inside folders work too).
-2. Commit and push.
+2. Commit and push (or upload and edit on GitHub's website).
+3. Wait for the **Music index** check on the commit (Actions tab, about half a
+   minute). It lists the music in `music-index.json`, which is what macOS
+   reads. A red cross means a JSON file in `music/` is broken: the check says
+   which file and line (usually a missing comma). It also warns about a
+   picture, song or lyrics file that an `info.json` names but that isn't
+   there.
 
-Every time macOS starts (Load macOS) or restarts, it asks GitHub what's in
-`music/` (one request) and downloads only what's new or changed into
-`coolui_music/`, showing "Adding new music 1 of 3" on the loading or restart
-screen. Once the desktop is up, a banner says what arrived ("2 new songs in
-Lofi"). Click it to open Music.
+Every time macOS starts (Load macOS) or restarts, it reads `music-index.json`
+and downloads only what's new or changed into `coolui_music/`, showing
+"Adding new music 1 of 3" on the loading or restart screen. Once the desktop
+is up, a banner says what arrived ("2 new songs in Lofi"). Click it to open
+Music. GitHub can take up to about 5 minutes to serve a new
+`music-index.json`, so a start right after a push may not see it yet.
 
 - Songs people add to their own `coolui_music/` stay. Nothing is ever deleted
   there, even when a file is removed from the repo.
@@ -152,8 +159,10 @@ Lofi"). Click it to open Music.
   version replaces the local copy. Make shared changes here rather than in
   `coolui_music/`.
 - What came from GitHub is remembered in `coolui_assets/music_library.json`.
-- GitHub allows 60 of these checks an hour from one network. If it says no,
-  macOS starts anyway and checks again next time.
+- `music-index.json` is made by `.github/scripts/music_index.py`; don't edit
+  it by hand. Without it, macOS falls back to asking GitHub's API, which
+  allows only 60 requests an hour from one network. If that says no, macOS
+  starts anyway and checks again next time.
 - GitHub takes files up to 100 MB, but big songs take longer on the first
   start after they're added.
 
@@ -198,10 +207,10 @@ folder without one is still a category (named after the folder):
 ```
 
 - `title`, `description`: shown on the category's page and in the sidebar.
-- `image`: a picture in the category's folder, a path in the workspace, an
-  `rbxassetid://` id, or an `https://` link to a PNG or JPEG (downloaded once
-  and kept in `coolui_assets/music_covers/`). Without one, the cover is the
-  category's `color` with its first letter.
+- `image` (or `cover`): a picture in the category's folder, a path in the
+  workspace, an `rbxassetid://` id, or an `https://` link to a PNG or JPEG
+  (downloaded once and kept in `coolui_assets/music_covers/`). Without one,
+  the cover is the category's `color` with its first letter.
 - `artist`: the songs' artist unless a song gives its own (categories inside
   it inherit it).
 - `genre`, `year`: shown under the title.
@@ -210,6 +219,27 @@ folder without one is still a category (named after the folder):
 - `songs`: a song's title, artist, picture, volume and `lyrics` file, by
   file name. It can also be a list, `[{"file": "rainy day.mp3", "title":
   "Rainy Day"}, …]`, which then sets the order (otherwise it's by file name).
+
+#### Covers
+
+A song's cover is any of these (the first one found):
+
+1. `"image"` or `"cover"` in its `info.json` entry: a picture in the same
+   folder (`"cover": "pull.png"`), or an id or link as above.
+2. A PNG or JPEG named like the song: `rainy day.png` next to `rainy day.mp3`.
+3. Otherwise the category's cover.
+
+Square pictures look best (others are cropped to a square), and about 500 to
+1000 pixels is plenty. Lyric Studio's Add to macOS can set a song's cover
+too. Remember the commas in `info.json` between entries:
+
+```json
+"Farex Pull My Pearl.mp3": {
+  "title": "Farex Pull My Pearl",
+  "artist": "DrDonut",
+  "cover": "pull.png"
+}
+```
 
 New Category (in the sidebar) makes a folder with a ready-to-fill `info.json`
 inside the category you're looking at and opens it in Notes. The info button
@@ -254,9 +284,9 @@ short version:
    `lofi/chill`), and check the title and artist. It goes into `coolui_music`
    in Real's workspace, and Music shows it within a few seconds.
 
-It copies the audio, saves the lyrics as `<title>.lyrics.json`, adds the
-Roblox thumbnail as the cover, and records the title and artist in the
-category's `info.json`. It only ever adds to your own PC: songs everyone gets
+It copies the audio, saves the lyrics as `<title>.lyrics.json`, adds a cover
+(the Roblox thumbnail, or a picture you choose with **Choose picture…**), and
+records the title and artist in the category's `info.json`. It only ever adds to your own PC: songs everyone gets
 come from this repo's `music/` folder, which only the repo's owner can
 change. From the command line it's one step:
 

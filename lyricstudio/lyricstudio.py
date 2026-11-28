@@ -1284,10 +1284,18 @@ class AddToMacOSWindow(tk.Toplevel):
         self.artist_var = tk.StringVar(value=app.song_artist)
         entry(self.artist_var, 5)
 
-        self.cover_var = tk.BooleanVar(value=app.cover_blob is not None)
-        tk.Checkbutton(self, text="Use the Roblox thumbnail as its cover", variable=self.cover_var,
-                       bg=BG, fg=FG, selectcolor=BG3, activebackground=BG, activeforeground=FG, anchor="w",
-                       state="normal" if app.cover_blob else "disabled").grid(row=6, column=1, sticky="w", pady=4)
+        # Its cover: the one Lyric Studio shows (the Roblox thumbnail), a
+        # picture of your own, or none
+        label("Cover", 6)
+        cover_row = tk.Frame(self, bg=BG)
+        cover_row.grid(row=6, column=1, sticky="w", padx=(0, 18), pady=6)
+        self.cover_blob = app.cover_blob
+        self.cover_text = tk.StringVar(value=("the Roblox thumbnail" if app.cover_blob and app.sound_id
+                                              else "the picture in Lyric Studio" if app.cover_blob else "none"))
+        tk.Label(cover_row, textvariable=self.cover_text, bg=BG, fg=FG, anchor="w", width=24).pack(side="left")
+        for text, command in (("Choose picture…", self.choose_cover), ("None", self.clear_cover)):
+            tk.Button(cover_row, text=text, command=command, bg=BG3, fg=FG, activebackground=HILIGHT,
+                      activeforeground=FG, relief="flat", padx=10, pady=2, cursor="hand2").pack(side="left", padx=(8, 0))
 
         # Where it goes: always this PC
         where = (f"Goes to this PC's Music: {self.root}" if self.root
@@ -1306,6 +1314,25 @@ class AddToMacOSWindow(tk.Toplevel):
         self.columnconfigure(1, weight=1)
         combo.focus_set()
 
+    def choose_cover(self):
+        """A PNG or JPEG of your own as the song's cover."""
+        path = filedialog.askopenfilename(parent=self, title="Choose a cover picture",
+                                          filetypes=[("Pictures", "*.png *.jpg *.jpeg"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            blob = self.library.prepare_cover(path)
+        except Exception as exc:  # noqa: BLE001 - shown to the user
+            self.app.notify("Can't use that picture", str(exc), error=True)
+            return
+        self.cover_blob = blob
+        self.cover_text.set(Path(path).name)
+        self.app._set_cover(blob)  # (Lyric Studio and Preview show it too)
+
+    def clear_cover(self):
+        self.cover_blob = None
+        self.cover_text.set("none")
+
     def on_add(self):
         category = self.category_var.get().strip()
         if not category:
@@ -1316,7 +1343,7 @@ class AddToMacOSWindow(tk.Toplevel):
         details = dict(
             title=self.title_var.get().strip() or app.audio_path.stem,
             artist=self.artist_var.get().strip(),
-            cover=app.cover_blob if self.cover_var.get() else None,
+            cover=self.cover_blob,
             sound_id=app.sound_id,
             name=self.keep_name,
         )
