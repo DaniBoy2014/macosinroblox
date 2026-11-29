@@ -1,7 +1,7 @@
 {
  "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
- "version": "b56982318821c8a0a56b4dfad5bb640052cc43c0",
- "commit": "12040d305bc7aba792f5e16701a4d4800bc59228",
+ "version": "203d75a11e0e4227bed4827e92f5049c6716bab7",
+ "commit": "0d2e8d13e27fd15d3c6c392e4f970c143d9908fe",
  "files": [
   {
    "path": "dance/Carl Dance.lyrics.json",
@@ -120,8 +120,8 @@
   },
   {
    "path": "fun/Tiktok Ranters Disstrack.lyrics.json",
-   "sha": "dcd31400302a98daddcbe85e6ea4deefca44306c",
-   "size": 8745
+   "sha": "249e15517a0dc8aaf059be0be9c51805db868f99",
+   "size": 8758
   },
   {
    "path": "fun/Tiktok Ranters Disstrack.mp3",
