@@ -10225,6 +10225,7 @@ local function createMacDesktop(session)
 			local GROQ_LIMIT = 24 * 1024 * 1024
 			local SoundService = game:GetService("SoundService")
 			local Players = game:GetService("Players")
+			local AssetService = game:GetService("AssetService")
 
 			-- A key kept in a file of its own (never in settings.json), shown masked
 			local function secretFile(path)
@@ -10628,6 +10629,280 @@ In "notes", say in one or two short sentences what you changed.]]
 				return newText
 			end
 
+			-- ---- info.json as it's written (keys in their order), to change one value ----
+			local function readOrdered(text)
+				local pos = 1
+				local function skip()
+					pos = text:find("[^ \t\r\n]", pos) or #text + 1
+				end
+				local function readString()
+					local start, i = pos, pos + 1
+					while true do
+						local character = text:sub(i, i)
+						if character == "\\" then
+							i += 2
+						elseif character == '"' then
+							break
+						elseif character == "" then
+							error("unfinished text")
+						else
+							i += 1
+						end
+					end
+					pos = i + 1
+					return text:sub(start, i)
+				end
+				local readValue
+				function readValue()
+					skip()
+					local character = text:sub(pos, pos)
+					if character == "{" or character == "[" then
+						local object = character == "{"
+						local closing = if object then "}" else "]"
+						local node = {kind = if object then "object" else "array", keys = {}, values = {}}
+						pos += 1
+						skip()
+						if text:sub(pos, pos) == closing then
+							pos += 1
+							return node
+						end
+						while true do
+							skip()
+							if object then
+								if text:sub(pos, pos) ~= '"' then
+									error("expected a key")
+								end
+								table.insert(node.keys, readString())
+								skip()
+								if text:sub(pos, pos) ~= ":" then
+									error("expected a colon")
+								end
+								pos += 1
+							end
+							table.insert(node.values, readValue())
+							skip()
+							local after = text:sub(pos, pos)
+							pos += 1
+							if after == closing then
+								return node
+							elseif after ~= "," then
+								error("expected a comma")
+							end
+						end
+					elseif character == '"' then
+						return {kind = "raw", raw = readString()}
+					end
+					local first, last = text:find("^[%w%.%+%-]+", pos)
+					if not first then
+						error("unexpected " .. character)
+					end
+					pos = last + 1
+					return {kind = "raw", raw = text:sub(first, last)}
+				end
+				local ok, node = pcall(readValue)
+				return if ok then node else nil
+			end
+			-- (two spaces a level, like Lyric Studio and Python write it)
+			local function writeOrdered(node, indent)
+				indent = indent or ""
+				if node.kind == "raw" then
+					return node.raw
+				end
+				local opening, closing = if node.kind == "object" then "{" else "[", if node.kind == "object" then "}" else "]"
+				if #node.values == 0 then
+					return opening .. closing
+				end
+				local inner = indent .. "  "
+				local parts = {}
+				for i, value in ipairs(node.values) do
+					table.insert(parts, inner .. (if node.kind == "object" then node.keys[i] .. ": " else "") .. writeOrdered(value, inner))
+				end
+				return opening .. "\n" .. table.concat(parts, ",\n") .. "\n" .. indent .. closing
+			end
+			local function rawText(raw)
+				local value = decode("[" .. raw .. "]")
+				return if type(value) == "table" then value[1] else nil
+			end
+			local function keyIndex(node, name)
+				for i, key in ipairs(node.keys) do
+					if rawText(key) == name then
+						return i
+					end
+				end
+				return nil
+			end
+			-- The song's cover in info.json text (or the category's, with no
+			-- file): its "image" if it has one, else "cover" (the rest of the
+			-- file stays as it is, apart from spacing)
+			local function withCover(text, file, coverName)
+				local root = readOrdered(text)
+				if not root or root.kind ~= "object" then
+					return nil, "its info.json isn't valid JSON"
+				end
+				local songsIndex = keyIndex(root, "songs")
+				local songs = songsIndex and root.values[songsIndex]
+				local entry = if file == nil then root else nil
+				if file == nil then
+					songs = nil
+				end
+				if songs and songs.kind == "object" then
+					for i, key in ipairs(songs.keys) do
+						if tostring(rawText(key) or ""):lower() == file:lower() and songs.values[i].kind == "object" then
+							entry = songs.values[i]
+						end
+					end
+				elseif songs and songs.kind == "array" then
+					for _, item in ipairs(songs.values) do
+						local fileIndex = item.kind == "object" and keyIndex(item, "file")
+						if fileIndex and tostring(rawText(item.values[fileIndex].raw or "") or ""):lower() == file:lower() then
+							entry = item
+						end
+					end
+				end
+				if not entry then
+					return nil, "the song isn't in its info.json"
+				end
+				local key = if keyIndex(entry, "image") then "image" else "cover"
+				local index = keyIndex(entry, key)
+				local value = {kind = "raw", raw = quoted(coverName)}
+				if index then
+					entry.values[index] = value
+				else
+					table.insert(entry.keys, quoted(key))
+					table.insert(entry.values, value)
+				end
+				local newText = writeOrdered(root) .. "\n"
+				if type(decode(newText)) ~= "table" then
+					return nil, "its info.json couldn't be changed safely"
+				end
+				return newText
+			end
+
+			-- ---- Covers: the square of a picture you choose, as a PNG ----
+			local COVER_SIZE = 512
+			local function openPicture(path)
+				local ok, image = pcall(function()
+					return AssetService:CreateEditableImageAsync(Content.fromUri(getcustomasset(path)))
+				end)
+				return if ok then image else nil
+			end
+			-- The square at (focusX, focusY) (0 to 1 along whichever side is
+			-- longer), shrunk to at most COVER_SIZE, as PNG bytes
+			local function squarePng(image, focusX, focusY)
+				local width, height = image.Size.X, image.Size.Y
+				local side = math.min(width, height)
+				local left = math.floor((width - side) * focusX + 0.5)
+				local top = math.floor((height - side) * focusY + 0.5)
+				local pixels = image:ReadPixelsBuffer(Vector2.new(left, top), Vector2.new(side, side))
+				local size = math.min(COVER_SIZE, side)
+				local step = side / size
+				-- (see-through pixels keep an alpha channel; otherwise plain RGB)
+				local opaque = true
+				for i = 3, side * side * 4 - 1, 4 * 97 do
+					if buffer.readu8(pixels, i) < 255 then
+						opaque = false
+						break
+					end
+				end
+				local channels = if opaque then 3 else 4
+				local rowBytes = size * channels + 1
+				local raw = buffer.create(rowBytes * size)
+				for y = 0, size - 1 do
+					local y0 = math.floor(y * step)
+					local y1 = math.max(y0 + 1, math.floor((y + 1) * step))
+					local base = y * rowBytes
+					buffer.writeu8(raw, base, 0) -- filter: none
+					for x = 0, size - 1 do
+						local x0 = math.floor(x * step)
+						local x1 = math.max(x0 + 1, math.floor((x + 1) * step))
+						local r, g, b, a, count = 0, 0, 0, 0, 0
+						for sy = y0, y1 - 1 do
+							local row = sy * side * 4
+							for sx = x0, x1 - 1 do
+								local at = row + sx * 4
+								r += buffer.readu8(pixels, at)
+								g += buffer.readu8(pixels, at + 1)
+								b += buffer.readu8(pixels, at + 2)
+								a += buffer.readu8(pixels, at + 3)
+								count += 1
+							end
+						end
+						local at = base + 1 + x * channels
+						buffer.writeu8(raw, at, r // count)
+						buffer.writeu8(raw, at + 1, g // count)
+						buffer.writeu8(raw, at + 2, b // count)
+						if channels == 4 then
+							buffer.writeu8(raw, at + 3, a // count)
+						end
+					end
+					if y % 32 == 31 then
+						task.wait()
+					end
+				end
+				return macMakePng(size, size, if opaque then 2 else 6, buffer.tostring(raw))
+			end
+			-- Lyric Studio names each cover it makes "<song> cover-<id>.png", so a
+			-- new crop is a new file (Roblox keeps showing a file's old picture)
+			local function madeCover(name, bare)
+				return name:lower():sub(1, #bare + 7) == bare:lower() .. " cover-" and name:lower():match(" cover%-%x+%.png$") ~= nil
+			end
+			-- (and a category's "cover-<id>.png")
+			local function madeCategoryCover(name)
+				return name:lower():match("^cover%-%x+%.png$") ~= nil
+			end
+
+			-- ---- Finding covers online (iTunes and Deezer: no key needed) ----
+			local function searchText(text)
+				return (text:gsub("[^%w%-%._~ ]", function(character)
+					return string.format("%%%02X", string.byte(character))
+				end):gsub(" ", "+"))
+			end
+			-- Up to 15 album covers for `query`: {title, artist, small, large}
+			local function findCovers(query)
+				local found, seen = {}, {}
+				local function add(title, artist, small, large)
+					if type(small) ~= "string" or type(large) ~= "string" or #found >= 15 then
+						return
+					end
+					local key = (tostring(title or "") .. "|" .. tostring(artist or "")):lower()
+					if seen[key] or seen[large] then
+						return
+					end
+					seen[key], seen[large] = true, true
+					table.insert(found, {title = tostring(title or ""), artist = tostring(artist or ""), small = small, large = large})
+				end
+				local function get(url)
+					local response = web({Url = url, Method = "GET", Headers = {["User-Agent"] = "macOS-in-Roblox"}})
+					return if response and tonumber(response.StatusCode) == 200 then decode(response.Body) else nil
+				end
+				local apple = get("https://itunes.apple.com/search?media=music&entity=song&limit=20&term=" .. searchText(query))
+				for _, item in ipairs(type(apple) == "table" and type(apple.results) == "table" and apple.results or {}) do
+					local art = type(item) == "table" and item.artworkUrl100
+					if type(art) == "string" then
+						add(item.collectionName or item.trackName, item.artistName, (art:gsub("100x100bb", "200x200bb")), (art:gsub("100x100bb", "600x600bb")))
+					end
+				end
+				local deezer = get("https://api.deezer.com/search?limit=20&q=" .. searchText(query))
+				for _, item in ipairs(type(deezer) == "table" and type(deezer.data) == "table" and deezer.data or {}) do
+					local album = type(item) == "table" and type(item.album) == "table" and item.album or {}
+					add(album.title or item.title, type(item.artist) == "table" and item.artist.name or "", album.cover_medium, album.cover_xl or album.cover_big)
+				end
+				return found
+			end
+			-- A picture from the web saved as `path` (without its extension);
+			-- returns the file's path, or nil
+			local function downloadPicture(url, path)
+				local ok, data = pcall(game.HttpGet, game, url)
+				if not ok or type(data) ~= "string" then
+					return nil
+				end
+				local kind = if data:sub(1, 4) == "\137PNG" then ".png" elseif data:sub(1, 3) == "\255\216\255" then ".jpg" else nil
+				if not kind or not pcall(writefile, path .. kind, data) then
+					return nil
+				end
+				return path .. kind
+			end
+
 			-- ---- Upload: the repo's owner only ----
 			local function base64(data)
 				for _, encode in ipairs({
@@ -10663,7 +10938,8 @@ In "notes", say in one or two short sentences what you changed.]]
 			local function github(token, method, path, body)
 				local response, problem = web({
 					Url = "https://api.github.com/repos/" .. ASSET_REPO .. path, Method = method,
-					Body = if body then HttpService:JSONEncode(body) else nil,
+					-- (a string is JSON already: a tree that deletes needs "sha": null)
+					Body = if type(body) == "string" then body elseif body then HttpService:JSONEncode(body) else nil,
 					Headers = {
 						Authorization = "Bearer " .. token, Accept = "application/vnd.github+json",
 						["X-GitHub-Api-Version"] = "2022-11-28", ["User-Agent"] = "macOS-in-Roblox", ["Content-Type"] = "application/json",
@@ -10686,8 +10962,9 @@ In "notes", say in one or two short sentences what you changed.]]
 				return data or {}
 			end
 			-- One commit with `files` ({path, data}); files GitHub already has are
-			-- left out. Returns the commit's short id, or nil and why
-			local function upload(token, files, message, progress)
+			-- left out, and the repo paths `remove(path)` says yes to are deleted.
+			-- Returns the commit's short id, or nil and why
+			local function upload(token, files, message, progress, remove)
 				progress("Asking GitHub where main is…")
 				local ref, problem = github(token, "GET", "/git/ref/heads/" .. ASSET_BRANCH)
 				if not ref then
@@ -10713,14 +10990,23 @@ In "notes", say in one or two short sentences what you changed.]]
 						if not blob or not blob.sha then
 							return nil, blobProblem or "GitHub didn't take " .. file.path
 						end
-						table.insert(entries, {path = file.path, mode = "100644", type = "blob", sha = blob.sha})
+						table.insert(entries, '{"path":' .. quoted(file.path) .. ',"mode":"100644","type":"blob","sha":' .. quoted(blob.sha) .. "}")
+					end
+				end
+				local keep = {}
+				for _, file in ipairs(files) do
+					keep[file.path] = true
+				end
+				for path in pairs(have) do
+					if remove and not keep[path] and remove(path) then
+						table.insert(entries, '{"path":' .. quoted(path) .. ',"mode":"100644","type":"blob","sha":null}')
 					end
 				end
 				if #entries == 0 then
 					return "", nil
 				end
 				progress("Making the commit…")
-				local tree, treeProblem = github(token, "POST", "/git/trees", {base_tree = baseTree, tree = entries})
+				local tree, treeProblem = github(token, "POST", "/git/trees", '{"base_tree":' .. quoted(baseTree) .. ',"tree":[' .. table.concat(entries, ",") .. "]}")
 				if not tree or not tree.sha then
 					return nil, treeProblem
 				end
@@ -10748,7 +11034,21 @@ In "notes", say in one or two short sentences what you changed.]]
 				if type(item) == "string" then
 					path = item
 				else
+					-- (Real's picker gives a file item: item:GetName(), item:Read())
+					for _, key in ipairs({"GetName", "getName"}) do
+						local method = get(key)
+						if type(method) == "function" then
+							local ok, value = pcall(method, item)
+							if ok and type(value) == "string" and value ~= "" then
+								name = value
+								break
+							end
+						end
+					end
 					for _, key in ipairs({"Name", "name", "FileName", "fileName"}) do
+						if name then
+							break
+						end
 						local value = get(key)
 						if type(value) == "string" and value ~= "" then
 							name = value
@@ -10801,7 +11101,7 @@ In "notes", say in one or two short sentences what you changed.]]
 					local sidebar, content = win.sidebar, win.content
 					local isOwner = Players.LocalPlayer and Players.LocalPlayer.UserId == MUSIC_REPO_OWNER
 					local sound = macNew("Sound", {Name = "coolui_lyricstudio", Volume = 0.8, Parent = SoundService})
-					local state = {song = nil, doc = nil, dirty = false, heard = nil, before = nil, selected = nil, follow = true}
+					local state = {song = nil, doc = nil, dirty = false, heard = nil, before = nil, selected = nil, follow = true, cleaned = false}
 					table.insert(win.cleanup, function()
 						sound:Destroy()
 					end)
@@ -10850,20 +11150,23 @@ In "notes", say in one or two short sentences what you changed.]]
 					macImage(cover, I.music, 26, C.inkSoft, {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 4})
 					local coverImage = macNew("ImageLabel", {BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Crop, Size = UDim2.fromScale(1, 1), Visible = false, ZIndex = 5, Parent = cover})
 					macCorner(coverImage, 10)
+					-- (the cover is a button too: it opens Cover)
+					local coverButton = macButton(cover, {Size = UDim2.fromScale(1, 1), ZIndex = 6})
 					local titleLabel = macLabel(content, "Lyric Studio", 18, Enum.FontWeight.Bold, C.ink, {
-						Position = UDim2.fromOffset(94, 14), Size = UDim2.new(1, -94 - 420, 0, 24), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
+						Position = UDim2.fromOffset(94, 14), Size = UDim2.new(1, -94 - 500, 0, 24), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
 					})
 					local artistLabel = macLabel(content, "", 13, Enum.FontWeight.Regular, C.inkSoft, {
-						Position = UDim2.fromOffset(94, 38), Size = UDim2.new(1, -94 - 420, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
+						Position = UDim2.fromOffset(94, 38), Size = UDim2.new(1, -94 - 500, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
 					})
 					local statusLabel = macLabel(content, "", 12, Enum.FontWeight.Regular, C.inkSoft, {
 						Position = UDim2.fromOffset(94, 58), Size = UDim2.new(1, -110, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
 					})
-					local actions = macNew("Frame", {BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 16), Size = UDim2.fromOffset(420, 30), ZIndex = 3, Parent = content})
+					local actions = macNew("Frame", {BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 16), Size = UDim2.fromOffset(500, 30), ZIndex = 3, Parent = content})
 					macNew("UIListLayout", {
 						FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right,
 						SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8), Parent = actions,
 					})
+					local coverChip = chip(actions, "Cover", {LayoutOrder = 0, ZIndex = 3})
 					local syncButton = chip(actions, "Auto-Sync", {LayoutOrder = 1, ZIndex = 3})
 					local cleanButton = chip(actions, "✨ Clean Up", {LayoutOrder = 2, ZIndex = 3})
 					local saveButton = chip(actions, "Save", {LayoutOrder = 3, ZIndex = 3}, true)
@@ -11107,6 +11410,7 @@ In "notes", say in one or two short sentences what you changed.]]
 					end
 
 					-- ---- Songs ----
+					local openCover -- (Cover, further down)
 					local function songsByCategory()
 						local root = readLibrary()
 						local groups = {}
@@ -11169,7 +11473,7 @@ In "notes", say in one or two short sentences what you changed.]]
 							return
 						end
 						sound:Stop()
-						state.song, state.doc, state.heard, state.before, state.selected = song, loadDocument(song), nil, nil, nil
+						state.song, state.doc, state.heard, state.before, state.selected, state.cleaned = song, loadDocument(song), nil, nil, nil, false
 						undoButton.Visible = false
 						markSaved()
 						titleLabel.Text = song.title
@@ -11182,9 +11486,9 @@ In "notes", say in one or two short sentences what you changed.]]
 						end
 						setStatus(if count > 0 then count .. " lyric lines" else "No lyrics yet")
 						coverImage.Visible = false
-						local picture = song.image or song.category.image
+						local picture = if song.image ~= nil then song.image else song.category.image
 						if picture ~= nil then
-							showImage(coverImage, picture, if song.image ~= nil then song.category.path else song.category.path)
+							showImage(coverImage, picture, song.category.path)
 						end
 						local okAsset, asset = pcall(getcustomasset, song.path)
 						sound.SoundId = if okAsset then asset else ""
@@ -11203,7 +11507,33 @@ In "notes", say in one or two short sentences what you changed.]]
 						local found = nil
 						for _, group in ipairs(songsByCategory()) do
 							order += 1
-							macLabel(songList, group.title, 12, Enum.FontWeight.SemiBold, C.inkSoft, {Size = UDim2.new(1, 0, 0, 24), LayoutOrder = order, ZIndex = 4, TextTruncate = Enum.TextTruncate.AtEnd})
+							local node = group.node
+							if node.parent then
+								-- (a category: click it to set its cover)
+								local header = macButton(songList, {Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, BackgroundColor3 = C.line, LayoutOrder = order, ZIndex = 4})
+								macCorner(header, 7)
+								local thumb = macNew("ImageLabel", {BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Crop, Position = UDim2.fromOffset(2, 4), Size = UDim2.fromOffset(18, 18), Visible = false, ZIndex = 5, Parent = header})
+								macCorner(thumb, 4)
+								if node.image ~= nil then
+									showImage(thumb, node.image, node.path)
+								end
+								macLabel(header, group.title, 12, Enum.FontWeight.SemiBold, C.inkSoft, {
+									Position = UDim2.fromOffset(if node.image ~= nil then 26 else 2, 0), Size = UDim2.new(1, if node.image ~= nil then -50 else -26, 1, 0),
+									TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 5,
+								})
+								local icon = macImage(header, I.image, 13, C.inkSoft, {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -6, 0.5, 0), ImageTransparency = 0.6, ZIndex = 5})
+								header.MouseEnter:Connect(function()
+									header.BackgroundTransparency, icon.ImageTransparency = 0.93, 0
+								end)
+								header.MouseLeave:Connect(function()
+									header.BackgroundTransparency, icon.ImageTransparency = 1, 0.6
+								end)
+								header.MouseButton1Click:Connect(function()
+									openCover({category = node})
+								end)
+							else
+								macLabel(songList, group.title, 12, Enum.FontWeight.SemiBold, C.inkSoft, {Size = UDim2.new(1, 0, 0, 24), LayoutOrder = order, ZIndex = 4, TextTruncate = Enum.TextTruncate.AtEnd})
+							end
 							for _, song in ipairs(group.node.songs) do
 								order += 1
 								local row = macButton(songList, {Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, BackgroundColor3 = C.accent, LayoutOrder = order, ZIndex = 4})
@@ -11333,7 +11663,7 @@ In "notes", say in one or two short sentences what you changed.]]
 					end)
 					undoButton.MouseButton1Click:Connect(function()
 						if state.before then
-							state.doc, state.before = state.before, nil
+							state.doc, state.before, state.cleaned = state.before, nil, false
 							undoButton.Visible = false
 							markDirty()
 							rebuildRows()
@@ -11417,13 +11747,50 @@ In "notes", say in one or two short sentences what you changed.]]
 					end)
 
 					-- ---- Clean Up ----
-					cleanButton.MouseButton1Click:Connect(function()
+					-- Claude fixes the open song's lines; returns a summary, or nil and why
+					local cleaning = false
+					local function runCleanUp(key, noteText)
 						local song, doc = state.song, state.doc
 						local has = false
 						for _, entry in ipairs(doc and doc.Lyrics or {}) do
 							has = has or isLyric(entry)
 						end
 						if not song or not has then
+							return nil, "There are no lyric lines to clean up yet: Auto-Sync or type some first."
+						elseif cleaning then
+							return nil, "Clean Up is already running."
+						end
+						cleaning = true
+						local before = HttpService:JSONDecode(HttpService:JSONEncode(doc))
+						local cleaned, notes = cleanUp(key, before, state.heard, tostring(noteText or ""), song)
+						cleaning = false
+						if state.song ~= song then
+							return nil, "Another song was opened meanwhile, so nothing was changed."
+						elseif not cleaned then
+							return nil, notes
+						end
+						local old, new = 0, 0
+						for _, entry in ipairs(before.Lyrics) do
+							old += if isLyric(entry) then 1 else 0
+						end
+						for _, entry in ipairs(cleaned.Lyrics) do
+							new += if isLyric(entry) then 1 else 0
+						end
+						state.before, state.doc, state.cleaned = before, cleaned, true
+						undoButton.Visible = true
+						markDirty()
+						rebuildRows()
+						local summary = string.format("Cleaned up: %d lines became %d. %s", old, new, notes)
+						setStatus(summary)
+						return summary
+					end
+					cleanButton.MouseButton1Click:Connect(function()
+						local doc = state.doc
+						local has = false
+						for _, entry in ipairs(doc and doc.Lyrics or {}) do
+							has = has or isLyric(entry)
+						end
+						if not state.song or not has then
 							setStatus("Auto-Sync or type some lines first.")
 							return
 						end
@@ -11446,48 +11813,435 @@ In "notes", say in one or two short sentences what you changed.]]
 							busy = true
 							setEnabled(go, false)
 							status.Text = "Cleaning up… (usually under a minute)"
-							local before = HttpService:JSONDecode(HttpService:JSONEncode(doc))
 							task.spawn(function()
-								local cleaned, notes = cleanUp(key, before, state.heard, note.Text, song)
+								local summary, problem = runCleanUp(key, note.Text)
 								busy = false
-								if state.song ~= song then
+								if not note.Parent then
 									return
-								end
-								if not cleaned then
-									status.Text = notes
+								elseif summary then
+									closeSheet()
+								else
+									status.Text = problem
 									setEnabled(go, true)
-									return
 								end
-								local old, new = 0, 0
-								for _, entry in ipairs(before.Lyrics) do
-									old += if isLyric(entry) then 1 else 0
-								end
-								for _, entry in ipairs(cleaned.Lyrics) do
-									new += if isLyric(entry) then 1 else 0
-								end
-								state.before, state.doc = before, cleaned
-								undoButton.Visible = true
-								markDirty()
-								rebuildRows()
-								closeSheet()
-								setStatus(string.format("Cleaned up: %d lines became %d. %s", old, new, notes))
 							end)
 						end)
 						cancel.MouseButton1Click:Connect(closeSheet)
 						note:CaptureFocus()
 					end)
 
+					-- ---- Cover: a picture, dragged into place in its square ----
+					local function freshId(length)
+						return (HttpService:GenerateGUID(false):gsub("%-", "")):sub(1, length):lower()
+					end
+					-- The cover's file, when it's a picture in the category's folder
+					local function coverFile(value, folder)
+						if type(value) ~= "string" or value:match("^%a[%w%+%.%-]*://") or value:match("^%s*%d+%s*$") then
+							return nil
+						end
+						local relative = value:match("^%s*(.-)%s*$"):gsub("\\", "/"):gsub("^%./", "")
+						local path = folder .. "/" .. relative
+						return if relative ~= "" and fileExists(path) then path else nil
+					end
+					-- The header's picture: the open song's cover, or its category's
+					local function paintCover()
+						coverImage.Visible = false
+						local song = state.song
+						local picture = song and (if song.image ~= nil then song.image else song.category.image)
+						if picture ~= nil then
+							showImage(coverImage, picture, song.category.path)
+						end
+					end
+					-- target: {song = song} or {category = node}. options: find (a
+					-- search to show right away), note (said first), done(text) (called
+					-- once the panel closes, with what happened)
+					function openCover(target, options)
+						options = options or {}
+						local song = target and target.song
+						local category = if song then song.category else target and target.category
+						local outcome = nil
+						local function finished()
+							local done = options.done
+							options.done = nil
+							if done then
+								task.spawn(done, outcome or "The user closed Cover without saving a picture.")
+							end
+						end
+						if not category then
+							setStatus("Pick a song first.")
+							outcome = "No song is open in Lyric Studio."
+							finished()
+							return
+						end
+						local forCategory = song == nil
+						local panel = openSheet(if forCategory then "Cover for " .. category.title else "Cover", (if options.note then options.note .. " " else "")
+							.. (if forCategory then "Songs in " .. category.title .. " without a cover of their own show this one." else "Choose a picture for this song.")
+							.. " Find Covers looks for album covers online. If a picture isn't square, drag it to pick the part that shows.")
+						local shade = sheet
+						local SIZE = 240
+						local holder = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, SIZE), LayoutOrder = 3, ZIndex = 22, Parent = panel})
+						local square = macNew("Frame", {
+							BackgroundColor3 = C.line, BackgroundTransparency = 0.9, AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromScale(0.5, 0),
+							Size = UDim2.fromOffset(SIZE, SIZE), ClipsDescendants = true, ZIndex = 22, Parent = holder,
+						})
+						local hint = macLabel(square, "No picture yet", 13, Enum.FontWeight.Medium, C.inkSoft, {
+							Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 23,
+						})
+						local picture = macNew("ImageLabel", {BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Stretch, Visible = false, ZIndex = 24, Parent = square})
+						local grab = macButton(square, {Size = UDim2.fromScale(1, 1), ZIndex = 25})
+						-- (the covers found online, to choose from, take the square's place)
+						local results = macNew("ScrollingFrame", {
+							BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), CanvasSize = UDim2.new(),
+							AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 4, ScrollBarImageColor3 = C.inkSoft,
+							Visible = false, ZIndex = 22, Parent = holder,
+						})
+						macNew("UIGridLayout", {
+							CellSize = UDim2.fromOffset(72, 72), CellPadding = UDim2.fromOffset(8, 8),
+							HorizontalAlignment = Enum.HorizontalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder, Parent = results,
+						})
+						local resultsHint = macLabel(holder, "", 13, Enum.FontWeight.Medium, C.inkSoft, {
+							Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, TextWrapped = true, Visible = false, ZIndex = 23,
+						})
+						local row = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 4, ZIndex = 22, Parent = panel})
+						macNew("UIListLayout", {
+							FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Center,
+							SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8), Parent = row,
+						})
+						local chooseButton = chip(row, "Choose Picture…", {LayoutOrder = 1, ZIndex = 22})
+						local findButton = chip(row, "Find Covers…", {LayoutOrder = 2, ZIndex = 22})
+						local centerButton = chip(row, "Center", {LayoutOrder = 3, ZIndex = 22})
+						local searchRow = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 34), LayoutOrder = 4, Visible = false, ZIndex = 22, Parent = panel})
+						local searchBox = sheetField(searchRow, "An album, a song or an artist", 1)
+						searchBox.Size = UDim2.new(1, -176, 1, 0)
+						local searchButton = chip(searchRow, "Search", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -88, 0, 2), Size = UDim2.fromOffset(80, 30), ZIndex = 22}, true)
+						local backButton = chip(searchRow, "Back", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 2), Size = UDim2.fromOffset(80, 30), ZIndex = 22})
+						local status = sheetStatus(panel, 5)
+						local saveCover = sheetButtons(panel, 6, "Save")
+
+						local open = true
+						local current = {image = nil, temp = nil, width = 0, height = 0, focusX = 0.5, focusY = 0.5, from = nil}
+						local thumbs = {}
+						local function place()
+							if not current.image then
+								picture.Visible, hint.Visible = false, true
+								return
+							end
+							local wide = current.width >= current.height
+							local width = if wide then SIZE * current.width / current.height else SIZE
+							local height = if wide then SIZE else SIZE * current.height / current.width
+							picture.Size = UDim2.fromOffset(width, height)
+							picture.Position = UDim2.fromOffset(-(width - SIZE) * current.focusX, -(height - SIZE) * current.focusY)
+							picture.Visible, hint.Visible = true, false
+						end
+						local function load(path)
+							local image = openPicture(path)
+							if not image then
+								status.Text = "That picture couldn't be opened (PNG or JPEG only)."
+								return false
+							end
+							if current.image then
+								current.image:Destroy()
+							end
+							current.image, current.width, current.height = image, image.Size.X, image.Size.Y
+							current.focusX, current.focusY, current.from = 0.5, 0.5, nil
+							local ok, asset = pcall(getcustomasset, path)
+							picture.Image = if ok then asset else ""
+							place()
+							status.Text = if current.width == current.height then "It's square already." else "Drag it to pick the part that shows."
+							return true
+						end
+						-- A picture saved to try: the last one goes
+						local function keep(path)
+							if load(path) then
+								if current.temp then
+									pcall(delfile, current.temp)
+								end
+								current.temp = path
+								return true
+							end
+							pcall(delfile, path)
+							return false
+						end
+						local existing = if song then coverFile(song.image, category.path) else coverFile(category.image, category.path)
+						if existing then
+							load(existing)
+						end
+
+						-- Dragging moves the picture inside the square
+						local dragging = nil
+						grab.MouseButton1Down:Connect(function()
+							if current.image then
+								dragging = {start = UserInputService:GetMouseLocation(), x = current.focusX, y = current.focusY}
+							end
+						end)
+						local moved = UserInputService.InputChanged:Connect(function(input)
+							if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+								local delta = (UserInputService:GetMouseLocation() - dragging.start) / getScale()
+								local spareX, spareY = picture.Size.X.Offset - SIZE, picture.Size.Y.Offset - SIZE
+								current.focusX = if spareX > 0.5 then math.clamp(dragging.x - delta.X / spareX, 0, 1) else 0.5
+								current.focusY = if spareY > 0.5 then math.clamp(dragging.y - delta.Y / spareY, 0, 1) else 0.5
+								place()
+							end
+						end)
+						local released = UserInputService.InputEnded:Connect(function(input)
+							if input.UserInputType == Enum.UserInputType.MouseButton1 then
+								dragging = nil
+							end
+						end)
+						shade.Destroying:Connect(function()
+							open = false
+							moved:Disconnect()
+							released:Disconnect()
+							if current.image then
+								current.image:Destroy()
+								current.image = nil
+							end
+							if current.temp then
+								pcall(delfile, current.temp)
+								current.temp = nil
+							end
+							for _, path in ipairs(thumbs) do
+								pcall(delfile, path)
+							end
+							finished()
+						end)
+
+						-- ---- Finding covers online ----
+						local finding = false
+						local function setFinding(on)
+							finding = on
+							square.Visible, row.Visible = not on, not on
+							results.Visible, searchRow.Visible = on, on
+							resultsHint.Visible = on and resultsHint.Text ~= ""
+						end
+						local picking = false
+						local function pick(cover)
+							if picking then
+								return
+							end
+							picking = true
+							status.Text = "Getting that cover…"
+							local base = MACOS_FOLDER .. "/cover_pick_" .. freshId(8)
+							local path = downloadPicture(cover.large, base) or downloadPicture(cover.small, base)
+							picking = false
+							if not open then
+								if path then
+									pcall(delfile, path)
+								end
+								return
+							elseif not path then
+								status.Text = "That cover couldn't be downloaded. Try another one."
+								return
+							end
+							if keep(path) then
+								current.from = cover
+								setFinding(false)
+								status.Text = "“" .. cover.title .. "”" .. (if cover.artist ~= "" then " by " .. cover.artist else "")
+									.. (if current.width == current.height then ". Press Save to use it." else ". Drag it to pick the part that shows.")
+							end
+						end
+						local searchId = 0
+						local function search(query)
+							query = tostring(query or ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
+							if query == "" then
+								resultsHint.Text = "Type what to look for."
+								resultsHint.Visible = finding
+								return 0
+							end
+							searchId += 1
+							local id = searchId
+							for _, child in ipairs(results:GetChildren()) do
+								if child:IsA("GuiObject") then
+									child:Destroy()
+								end
+							end
+							resultsHint.Text = "Looking for covers…"
+							resultsHint.Visible = finding
+							local found = findCovers(query)
+							if id ~= searchId or not open then
+								return 0
+							end
+							resultsHint.Text = if #found == 0 then "No covers found for “" .. query .. "”. Try the album's name, or the artist's." else ""
+							resultsHint.Visible = finding and #found == 0
+							status.Text = if #found > 0 then "Pick a cover (point at one to see its album)." else ""
+							for index, cover in ipairs(found) do
+								local cell = macButton(results, {BackgroundTransparency = 0.9, BackgroundColor3 = C.line, LayoutOrder = index, ZIndex = 23})
+								macCorner(cell, 8)
+								local image = macNew("ImageLabel", {BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Crop, Size = UDim2.fromScale(1, 1), ZIndex = 24, Parent = cell})
+								macCorner(image, 8)
+								task.spawn(function()
+									local path = downloadPicture(cover.small, MACOS_FOLDER .. "/cover_thumb_" .. freshId(8))
+									if path and not open then
+										pcall(delfile, path)
+									elseif path then
+										table.insert(thumbs, path)
+										local ok, asset = pcall(getcustomasset, path)
+										image.Image = if ok then asset else ""
+									end
+								end)
+								cell.MouseEnter:Connect(function()
+									status.Text = "“" .. cover.title .. "”" .. (if cover.artist ~= "" then " by " .. cover.artist else "")
+								end)
+								cell.MouseButton1Click:Connect(function()
+									task.spawn(pick, cover)
+								end)
+							end
+							return #found
+						end
+						local defaultQuery = if song then song.title .. (if song.artist and song.artist ~= "" then " " .. song.artist else "")
+							else category.title .. (if category.artist and category.artist ~= "" then " " .. category.artist else "")
+						findButton.MouseButton1Click:Connect(function()
+							if searchBox.Text == "" then
+								searchBox.Text = defaultQuery
+							end
+							setFinding(true)
+							if #results:GetChildren() <= 1 then
+								task.spawn(search, searchBox.Text)
+							end
+						end)
+						searchButton.MouseButton1Click:Connect(function()
+							task.spawn(search, searchBox.Text)
+						end)
+						searchBox.FocusLost:Connect(function(enter)
+							if enter then
+								task.spawn(search, searchBox.Text)
+							end
+						end)
+						backButton.MouseButton1Click:Connect(function()
+							setFinding(false)
+						end)
+
+						chooseButton.MouseButton1Click:Connect(function()
+							if type(openfiledialog) ~= "function" then
+								status.Text = "This executor has no file picker. Put a picture named like the song in its folder instead."
+								return
+							end
+							local okPick, picked = pcall(openfiledialog)
+							if not okPick or not picked then
+								return
+							end
+							local name, data = readPicked(picked)
+							local extension = name and macExtension(name) or ""
+							if not data or not MAC_IMAGE_EXTENSIONS[extension] then
+								status.Text = "Choose a PNG or JPEG picture."
+								return
+							end
+							-- (a fresh name each time, or Roblox would show the last picture again)
+							local temp = MACOS_FOLDER .. "/cover_pick_" .. freshId(8) .. "." .. extension
+							if not pcall(writefile, temp, data) then
+								status.Text = "That picture couldn't be read."
+								return
+							end
+							keep(temp)
+						end)
+						centerButton.MouseButton1Click:Connect(function()
+							current.focusX, current.focusY = 0.5, 0.5
+							place()
+						end)
+						local saving = false
+						saveCover.MouseButton1Click:Connect(function()
+							if saving then
+								return
+							elseif not current.image then
+								status.Text = if finding then "Pick one of the covers first." else "Choose a picture first."
+								return
+							end
+							saving = true
+							status.Text = "Saving…"
+							task.spawn(function()
+								local okPng, png = pcall(squarePng, current.image, current.focusX, current.focusY)
+								if not okPng then
+									saving = false
+									status.Text = "Couldn't make the cover: " .. tostring(png)
+									return
+								end
+								local folder = category.path
+								local bare = if song then (song.file:gsub("%.%w+$", "")) else nil
+								local name = (if song then bare .. " cover-" else "cover-") .. freshId(6) .. ".png"
+								local okWrite, problem = pcall(function()
+									writefile(folder .. "/" .. name, png)
+									-- info.json: the song (added if it isn't there) or the category, with this cover
+									local infoPath = folder .. "/info.json"
+									local infoText = if fileExists(infoPath) then readfile(infoPath)
+										else '{\n  "title": ' .. quoted(category.title) .. ',\n  "songs": {}\n}\n'
+									local merged = if song then withSong(infoText, song.file, song.title, song.artist or "") or infoText else infoText
+									local covered, coverProblem = withCover(merged, if song then song.file else nil, name)
+									if not covered then
+										error(coverProblem, 0)
+									end
+									writefile(infoPath, covered)
+									-- (and the cover this replaces, if Lyric Studio made it)
+									for _, entry in ipairs(macListFolder(folder)) do
+										if not entry.folder and entry.name ~= name and (if song then madeCover(entry.name, bare) else madeCategoryCover(entry.name)) then
+											pcall(delfile, entry.path)
+										end
+									end
+								end)
+								saving = false
+								if not okWrite then
+									pcall(delfile, folder .. "/" .. name)
+									status.Text = "Couldn't save the cover: " .. tostring(problem)
+									return
+								end
+								local from = if current.from then " (“" .. current.from.title .. "”" .. (if current.from.artist ~= "" then " by " .. current.from.artist else "") .. ")" else ""
+								if song then
+									song.image = name
+									outcome = "The user saved a cover for “" .. song.title .. "”" .. from .. "."
+								else
+									category.image = name
+									if state.song and state.song.category.path == category.path then
+										state.song.category.image = name
+									end
+									outcome = "The user saved a cover for the category " .. category.title .. from .. "."
+								end
+								closeSheet()
+								paintCover()
+								if forCategory then
+									fillSongs()
+								end
+								setStatus((if forCategory then category.title .. "'s cover saved" else "Cover saved") .. ". Music shows it now"
+									.. (if isOwner then ", and Upload puts it on GitHub." else "."))
+							end)
+						end)
+						if options.find then
+							searchBox.Text = if tostring(options.find):match("%S") then tostring(options.find) else defaultQuery
+							setFinding(true)
+							task.spawn(search, searchBox.Text)
+						end
+						return panel
+					end
+					coverChip.MouseButton1Click:Connect(function()
+						openCover({song = state.song})
+					end)
+					coverButton.MouseButton1Click:Connect(function()
+						openCover({song = state.song})
+					end)
+
 					-- ---- Upload (the repo's owner) ----
-					uploadButton.MouseButton1Click:Connect(function()
+					-- options: note (said first), done(text) (called once the panel
+					-- closes, with what happened)
+					local function openUpload(options)
+						options = options or {}
+						local outcome, lastProblem = nil, nil
+						local function finished()
+							local done = options.done
+							options.done = nil
+							if done then
+								task.spawn(done, outcome or (if lastProblem then lastProblem .. " Then the user closed the panel." else "The user cancelled the upload."))
+							end
+						end
 						local song = state.song
 						if not isOwner or not song then
+							outcome = if not song then "No song is open in Lyric Studio." else "Only the repo's owner can upload."
+							finished()
 							return
 						end
 						local relative = song.category.path:sub(#MUSIC_FOLDER + 2)
 						local folder = "music/" .. (if relative ~= "" then relative .. "/" else "")
-						local panel = openSheet("Upload to GitHub", string.format(
-							"Puts this song, its lyrics and its cover in %s/%s and adds it to that category's info.json. Everyone gets it the next time macOS starts. It needs a GitHub token that can write to the repo (a fine-grained token with Contents: Read and write on %s), kept in coolui_assets.",
-							ASSET_REPO, folder, ASSET_REPO))
+						local panel = openSheet("Upload to GitHub", (if options.note then options.note .. " " else "") .. string.format(
+							"Puts “%s”, its lyrics and its covers in %s/%s and adds it to that category's info.json. Everyone gets it the next time macOS starts. It needs a GitHub token that can write to the repo (a fine-grained token with Contents: Read and write on %s), kept in coolui_assets.",
+							song.title, ASSET_REPO, folder, ASSET_REPO))
+						sheet.Destroying:Connect(finished)
 						keyRow(panel, githubToken, 3, "Paste your GitHub token (github_pat_…)")
 						local status = sheetStatus(panel, 4)
 						local go = sheetButtons(panel, 5, "Upload")
@@ -11522,11 +12276,18 @@ In "notes", say in one or two short sentences what you changed.]]
 								if fileExists(lyricsPath) then
 									add(lyricsPath, folder .. lyricsPath:match("([^/]+)$"))
 								end
-								if type(song.image) == "string" and not song.image:match("^%a+://") and not song.image:match("^%d+$") then
-									local picture = song.category.path .. "/" .. song.image:gsub("^%./", "")
-									if fileExists(picture) then
-										add(picture, folder .. song.image:gsub("^%./", ""))
-									end
+								-- Its cover, when that's a picture in its folder
+								local songCover = coverFile(song.image, song.category.path)
+								local coverName = if songCover then (song.image:match("^%s*(.-)%s*$"):gsub("\\", "/"):gsub("^%./", "")) else nil
+								if coverName then
+									add(songCover, folder .. coverName)
+								end
+								-- And the category's, when Lyric Studio made it
+								local categoryCover = coverFile(song.category.image, song.category.path)
+								local categoryName = categoryCover and categoryCover:match("([^/]+)$")
+								categoryName = if categoryName and madeCategoryCover(categoryName) then categoryName else nil
+								if categoryName then
+									add(categoryCover, folder .. categoryName)
 								end
 								-- info.json: the repo's own, with this song added if it isn't there
 								local infoText = nil
@@ -11542,24 +12303,49 @@ In "notes", say in one or two short sentences what you changed.]]
 										else '{\n  "title": ' .. quoted(song.category.title) .. ',\n  "songs": {}\n}\n'
 								end
 								local merged, mergeProblem = withSong(infoText, song.file, song.title, song.artist or "")
+								if merged and coverName then
+									merged = withCover(merged, song.file, coverName) or merged
+								end
+								if merged and categoryName then
+									merged = withCover(merged, nil, categoryName) or merged
+								end
 								if merged then
 									table.insert(files, {path = folder .. "info.json", data = merged})
 								end
+								-- Covers Lyric Studio made before (for this song, or for the
+								-- category when there's a new one) go from the repo
+								local bare = song.file:gsub("%.%w+$", "")
+								local function replaced(path)
+									local name = path:sub(#folder + 1)
+									return path:sub(1, #folder) == folder and not name:find("/")
+										and (madeCover(name, bare) or (categoryName ~= nil and madeCategoryCover(name)))
+								end
 								local commit, problem = upload(token, files, string.format("Add “%s” to %s (Lyric Studio on macOS)", song.title, relative), function(text)
 									status.Text = text
-								end)
+								end, replaced)
 								busy = false
 								setEnabled(go, true)
 								if not commit then
 									status.Text = "Didn't upload: " .. tostring(problem)
+									lastProblem = "The upload didn't work (" .. tostring(problem) .. ")."
 								elseif commit == "" then
 									status.Text = "GitHub already has all of it."
+									outcome = "GitHub already had all of “" .. song.title .. "”, so nothing new was uploaded."
 								else
 									status.Text = "Uploaded (" .. commit .. "). Everyone gets it at their next start, once GitHub's Music index check has run."
 										.. (if mergeProblem then " info.json wasn't changed: " .. mergeProblem .. "." else "")
+									outcome = "Uploaded “" .. song.title .. "” to GitHub (commit " .. commit .. ")." .. (if mergeProblem then " Its info.json wasn't changed: " .. mergeProblem .. "." else "")
+								end
+								-- (done: Ask hears now, while the panel stays to read)
+								if commit then
+									finished()
 								end
 							end)
 						end)
+						return panel
+					end
+					uploadButton.MouseButton1Click:Connect(function()
+						openUpload()
 					end)
 
 					-- ---- Open File… ----
@@ -11650,6 +12436,161 @@ In "notes", say in one or two short sentences what you changed.]]
 							setStatus("Added to Music. Press Auto-Sync to make its lyrics.")
 						end)
 					end)
+
+					-- ---- For Ask (Spotlight's Claude) ----
+					local studio = {}
+					win.lyrics = studio
+					local function lyricCount()
+						local count = 0
+						for _, entry in ipairs(state.doc and state.doc.Lyrics or {}) do
+							count += if isLyric(entry) then 1 else 0
+						end
+						return count
+					end
+					-- The open song's lines, as "time  text"
+					function studio.lines(limit)
+						limit = limit or 80
+						local out = {}
+						for _, entry in ipairs(state.doc and state.doc.Lyrics or {}) do
+							if isLyric(entry) then
+								if #out >= limit then
+									table.insert(out, string.format("… and %d more lines", lyricCount() - limit))
+									break
+								end
+								table.insert(out, timeText(tonumber(entry.TimeStart)) .. "  " .. entry.Line)
+							end
+						end
+						return table.concat(out, "\n")
+					end
+					-- One line for the desktop's state
+					function studio.brief()
+						local song = state.song
+						if not song then
+							return "no song open"
+						end
+						local count = lyricCount()
+						return string.format("“%s” open, %s%s%s", song.title, if count > 0 then count .. " lyric lines" else "no lyrics yet",
+							if state.cleaned then ", cleaned up with Claude" elseif count > 0 then ", not cleaned up this session" else "",
+							if state.dirty then ", not saved" else "")
+					end
+					function studio.status()
+						local out = {}
+						local song = state.song
+						if song then
+							local count = lyricCount()
+							table.insert(out, string.format("Open: “%s”%s, in the category %s (%s)", song.title,
+								if song.artist and song.artist ~= "" then " by " .. song.artist else "", song.category.title, song.path))
+							table.insert(out, "Song cover: " .. (if song.image ~= nil then "its own" elseif song.category.image ~= nil then "none (it shows the category's)" else "none"))
+							table.insert(out, "Category cover: " .. (if song.category.image ~= nil then "set" else "none"))
+							table.insert(out, "Lyrics: " .. (if count > 0 then count .. " lines" else "none yet (Auto-Sync makes them; it needs the user's Groq key, so they press it themselves)")
+								.. (if state.cleaned then ", cleaned up with Claude this session" else "")
+								.. (if state.dirty then ", changed but not saved" elseif song.lyrics then ", saved" else ""))
+							if count > 0 then
+								table.insert(out, "Lines:\n" .. studio.lines(80))
+							end
+						else
+							table.insert(out, "No song is open.")
+						end
+						table.insert(out, "Upload: " .. (if isOwner then "allowed (the user owns the repo)" else "not available: only the repo's owner can upload"))
+						local names = {}
+						for _, group in ipairs(songsByCategory()) do
+							for _, item in ipairs(group.node.songs) do
+								table.insert(names, item.title .. " [" .. group.title .. "]" .. (if item.lyrics then " (has lyrics)" else ""))
+							end
+						end
+						table.insert(out, "Songs: " .. (if #names > 0 then table.concat(names, "; ") else "none"))
+						return table.concat(out, "\n")
+					end
+					-- Opens the song whose name matches best; returns its title, or nil and why
+					function studio.open(name)
+						local query = tostring(name or ""):lower():match("^%s*(.-)%s*$")
+						if query == "" then
+							return nil, "Say which song."
+						end
+						local best, bestScore = nil, 0
+						for _, group in ipairs(songsByCategory()) do
+							for _, item in ipairs(group.node.songs) do
+								local title, file = item.title:lower(), item.file:lower()
+								local score = if title == query or file == query or file:gsub("%.%w+$", "") == query then 3
+									elseif title:find(query, 1, true) or file:find(query, 1, true) then 2
+									elseif query:find(title, 1, true) then 1
+									else 0
+								if score > bestScore then
+									best, bestScore = item, score
+								end
+							end
+						end
+						if not best then
+							return nil, "There's no song called “" .. tostring(name) .. "” in Music."
+						elseif state.song and state.song.path == best.path then
+							return state.song.title
+						elseif state.dirty and state.song and state.song.path ~= best.path then
+							return nil, "“" .. state.song.title .. "” has changes that aren't saved. Save them first (or ask the user)."
+						end
+						local song = fillSongs(best.path)
+						if song then
+							openSong(song)
+						end
+						return if state.song and state.song.path == best.path then best.title else nil, "“" .. best.title .. "” didn't open."
+					end
+					function studio.cleanUp(noteText)
+						local key = macClaudeKey.read()
+						if not key then
+							return nil, "There's no Claude key."
+						end
+						setStatus("Ask is cleaning up the lyrics… (usually under a minute)")
+						local summary, problem = runCleanUp(key, noteText)
+						if not summary then
+							setStatus(problem)
+						end
+						return summary, problem
+					end
+					function studio.save()
+						if not state.song then
+							return nil, "No song is open."
+						end
+						if save() then
+							return "Saved the lyrics of “" .. state.song.title .. "” next to the song. Music shows them now."
+						end
+						return nil, statusLabel.Text
+					end
+					-- Shows the covers found online in Cover; done(text) once it closes
+					function studio.findCovers(query, forCategory, categoryName, done)
+						local target = nil
+						if categoryName and tostring(categoryName):match("%S") then
+							local wanted = tostring(categoryName):lower():match("^%s*(.-)%s*$")
+							for _, group in ipairs(songsByCategory()) do
+								local node = group.node
+								if node.parent and (node.title:lower() == wanted or node.name:lower() == wanted or group.title:lower() == wanted) then
+									target = {category = node}
+								end
+							end
+							if not target then
+								return nil, "There's no category called “" .. tostring(categoryName) .. "”."
+							end
+						elseif forCategory then
+							if not state.song or not state.song.category.parent then
+								return nil, if state.song then "This song isn't in a category." else "No song is open: say which category."
+							end
+							target = {category = state.song.category}
+						elseif state.song then
+							target = {song = state.song}
+						else
+							return nil, "No song is open."
+						end
+						openCover(target, {find = query or "", note = "Ask found these covers: pick one and press Save, or close this.", done = done})
+						return true
+					end
+					-- Shows Upload; it only uploads if the user presses Upload
+					function studio.publish(done)
+						if not isOwner then
+							return nil, "Only the repo's owner can upload."
+						elseif not state.song then
+							return nil, "No song is open."
+						end
+						openUpload({note = "Ask wants to upload this song. Press Upload if that's OK.", done = done})
+						return true
+					end
 
 					function win.handle(request)
 						if request and request.path then
@@ -15627,16 +16568,16 @@ In "notes", say in one or two short sentences what you changed.]]
 				return getcustomasset(path)
 			end
 
+			-- The same colors, deeper, so they hold up over a bright wallpaper
+			local vivid = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(168, 92, 255)), ColorSequenceKeypoint.new(0.2, Color3.fromRGB(255, 120, 205)),
+				ColorSequenceKeypoint.new(0.4, Color3.fromRGB(96, 128, 255)), ColorSequenceKeypoint.new(0.6, Color3.fromRGB(255, 72, 98)),
+				ColorSequenceKeypoint.new(0.8, Color3.fromRGB(255, 166, 64)), ColorSequenceKeypoint.new(1, Color3.fromRGB(178, 98, 255)),
+			})
 			local glow = nil
 			local function buildGlow()
 				local holder = macNew("Frame", {Name = "AskGlow", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 45, Parent = gui})
 				local image = getEdgeGlow()
-				-- The same colors, deeper, so they hold up over a bright wallpaper
-				local vivid = ColorSequence.new({
-					ColorSequenceKeypoint.new(0, Color3.fromRGB(168, 92, 255)), ColorSequenceKeypoint.new(0.2, Color3.fromRGB(255, 120, 205)),
-					ColorSequenceKeypoint.new(0.4, Color3.fromRGB(96, 128, 255)), ColorSequenceKeypoint.new(0.6, Color3.fromRGB(255, 72, 98)),
-					ColorSequenceKeypoint.new(0.8, Color3.fromRGB(255, 166, 64)), ColorSequenceKeypoint.new(1, Color3.fromRGB(178, 98, 255)),
-				})
 				-- {reach (fraction of the screen's height), opacity, spin (degrees a second)}
 				local layers = {}
 				for _, spec in ipairs({{0.095, 0.6, 30}, {0.036, 1, -44}}) do
@@ -15695,6 +16636,90 @@ In "notes", say in one or two short sentences what you changed.]]
 						glowConnection = nil
 					end
 				end)
+			end
+
+			-- ---- A rainbow ring around each window Ask is working in ----
+			-- (a soft halo behind the window, a glow just inside its edge and a
+			-- crisp line along it, all turning; gone when the turn ends)
+			local rings = {}
+			local ringConnection = nil
+			local function ringFor(win)
+				local ring = win.askRing
+				if ring and ring.holder.Parent then
+					return ring
+				end
+				local reach = 30
+				local halo = macNew("ImageLabel", {
+					Name = "AskHalo", BackgroundTransparency = 1, Image = assets.glow or "", ImageTransparency = 1,
+					ScaleType = Enum.ScaleType.Slice, SliceCenter = Rect.new(63, 63, 65, 65), SliceScale = reach / 63,
+					Position = UDim2.fromOffset(-reach, -reach), Size = UDim2.new(1, reach * 2, 1, reach * 2), ZIndex = 1, Parent = win.frame,
+				})
+				local holder = macNew("Frame", {Name = "AskRing", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 60, Parent = win.frame})
+				local inner = macNew("ImageLabel", {
+					BackgroundTransparency = 1, Image = getEdgeGlow(), ImageTransparency = 1, ScaleType = Enum.ScaleType.Slice,
+					SliceCenter = Rect.new(63, 63, 65, 65), SliceScale = 18 / 60, Size = UDim2.fromScale(1, 1), ZIndex = 60, Parent = holder,
+				})
+				local line = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 61, Parent = holder})
+				macCorner(line, D.windowRadius)
+				local stroke = macStroke(line, Color3.new(1, 1, 1), 1, 2.5)
+				local gradients = {}
+				for _, parent in ipairs({halo, inner, stroke}) do
+					table.insert(gradients, macNew("UIGradient", {Color = vivid, Parent = parent}))
+				end
+				for _, item in ipairs({halo, holder, inner, line}) do
+					pcall(function()
+						item.Interactable = false -- never in the way of a click
+					end)
+				end
+				ring = {halo = halo, holder = holder, inner = inner, stroke = stroke, gradients = gradients, level = 0, target = 0}
+				win.askRing = ring
+				return ring
+			end
+			-- Lights a window's ring (and brings the window forward)
+			function ask.workOn(win)
+				if not win or win.closed then
+					return
+				end
+				local ok, ring = pcall(ringFor, win)
+				if not ok then
+					warn("[coolui] Ask's window ring failed: " .. tostring(ring))
+					return
+				end
+				ring.target = 1
+				rings[win] = ring
+				if ringConnection then
+					return
+				end
+				local started = os.clock()
+				ringConnection = connect(RunService.RenderStepped, function(dt)
+					local t = os.clock() - started
+					local pulse = 0.5 + 0.5 * math.sin(t * 2.3)
+					for lit, each in pairs(rings) do
+						each.level += math.clamp(each.target - each.level, -dt * 2.5, dt * 2.5)
+						each.halo.ImageTransparency = 1 - each.level * 0.55 * (0.8 + 0.2 * pulse)
+						each.inner.ImageTransparency = 1 - each.level * 0.45 * (0.85 + 0.15 * pulse)
+						each.stroke.Transparency = 1 - each.level * 0.9
+						for i, gradient in ipairs(each.gradients) do
+							gradient.Rotation = (t * (if i == 1 then 36 else 64)) % 360
+						end
+						if (each.level <= 0 and each.target == 0) or lit.closed or not each.holder.Parent then
+							each.halo:Destroy()
+							each.holder:Destroy()
+							lit.askRing = nil
+							rings[lit] = nil
+						end
+					end
+					if next(rings) == nil then
+						ringConnection:Disconnect()
+						ringConnection = nil
+					end
+				end)
+			end
+			-- Fades every ring out (the turn is over)
+			function ask.doneWorking()
+				for _, ring in pairs(rings) do
+					ring.target = 0
+				end
 			end
 
 			-- ---- Talking to Anthropic ----
@@ -15846,7 +16871,7 @@ In "notes", say in one or two short sentences what you changed.]]
 			end
 			local TOOLS = [==[[
 {"name":"get_desktop_state","description":"What's on the screen now: the open windows (front first, with the ids window_action takes), the focused one, Light or Dark appearance, the background, Wi-Fi and ping, what Music is playing, the time and the screen size.","input_schema":{"type":"object","properties":{}}},
-{"name":"open_app","description":"Opens an app, or brings it to the front if it's already open. trash opens the Trash in Finder; about opens About This Mac.","input_schema":{"type":"object","properties":{"app":{"type":"string","enum":["finder","notes","chat","terminal","music","youtube","timer","settings","trash","about"]},"settings_pane":{"type":"string","enum":["Wi-Fi","Battery","General","Appearance","Wallpaper","Ask","About"],"description":"For settings: which pane to show."}},"required":["app"]}},
+{"name":"open_app","description":"Opens an app, or brings it to the front if it's already open. trash opens the Trash in Finder; about opens About This Mac.","input_schema":{"type":"object","properties":{"app":{"type":"string","enum":["finder","notes","chat","terminal","music","lyrics","youtube","timer","settings","trash","about"]},"settings_pane":{"type":"string","enum":["Wi-Fi","Battery","General","Appearance","Wallpaper","Ask","About"],"description":"For settings: which pane to show."}},"required":["app"]}},
 {"name":"window_action","description":"Focuses, closes, minimizes, restores (un-minimizes) or zooms a window. Window ids come from get_desktop_state.","input_schema":{"type":"object","properties":{"window_id":{"type":"integer"},"action":{"type":"string","enum":["focus","close","minimize","restore","zoom"]}},"required":["window_id","action"]}},
 {"name":"list_folder","description":"Lists a folder in the workspace (what Finder shows). Paths are relative to the workspace with forward slashes; an empty path is the workspace itself.","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
 {"name":"search_files","description":"Finds files and folders in the workspace (a few levels deep) whose names contain the text.","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
@@ -15858,7 +16883,8 @@ In "notes", say in one or two short sentences what you changed.]]
 {"name":"system_action","description":"Locks the screen, or shows the user the confirmation for Sleep, Restart or Shut Down (they can cancel). If it goes ahead, that's the end of your turn.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["lock_screen","sleep","restart","shut_down"]}},"required":["action"]}},
 {"name":"copy_to_clipboard","description":"Puts text on the user's clipboard.","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},
 {"name":"start_timer","description":"Starts a countdown in the Timer app. When it's done the user hears a chime and sees a banner.","input_schema":{"type":"object","properties":{"seconds":{"type":"integer","description":"How long, in seconds (1 to 86399)."}},"required":["seconds"]}},
-{"name":"youtube","description":"Opens the YouTube app on a search or a YouTube link. With play true it plays the top result (or the link). kind picks videos, Shorts or live streams. Watching needs the YouTube helper running on the user's PC; if it isn't, the app shows how to start it.","input_schema":{"type":"object","properties":{"query":{"type":"string","description":"What to search for, or a YouTube link."},"kind":{"type":"string","enum":["video","shorts","live"]},"play":{"type":"boolean"}},"required":["query"]}}
+{"name":"youtube","description":"Opens the YouTube app on a search or a YouTube link. With play true it plays the top result (or the link). kind picks videos, Shorts or live streams. Watching needs the YouTube helper running on the user's PC; if it isn't, the app shows how to start it.","input_schema":{"type":"object","properties":{"query":{"type":"string","description":"What to search for, or a YouTube link."},"kind":{"type":"string","enum":["video","shorts","live"]},"play":{"type":"boolean"}},"required":["query"]}},
+{"name":"lyric_studio","description":"Works in Lyric Studio (opening it if needed), the app where songs in Music get synced lyrics and covers. status: the open song, its lyric lines with their times, its covers, whether it was cleaned up, and every song. open_song: opens a song (song: part of its name). clean_up: has Claude Sonnet 5.5 fix the open song's lines (one sung phrase a line, misheard words fixed, the timing kept); note says anything else to fix. It costs the user a few cents, isn't saved until save, and the user can press Undo Clean Up. save: saves the open song's lyrics, so Music shows them. find_covers: looks up album covers online (query, or else the song's title and artist) and shows them in Lyric Studio for the user to choose from; target category sets the category's cover instead of the song's (category: its name, else the open song's). It returns once the user saves a cover or closes the panel. publish: shows the user Lyric Studio's Upload panel for the open song (its audio, lyrics and covers go to the public macOS in Roblox repo on GitHub, for everyone); nothing is uploaded unless the user presses Upload there, and only the repo's owner can.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["status","open_song","clean_up","save","find_covers","publish"]},"song":{"type":"string","description":"For open_song."},"note":{"type":"string","description":"For clean_up: what else to fix, like a name the singer says."},"query":{"type":"string","description":"For find_covers: what to search for."},"target":{"type":"string","enum":["song","category"],"description":"For find_covers."},"category":{"type":"string","description":"For find_covers with target category."}},"required":["action"]}}
 ]]==]
 			-- What the panel says while each tool runs
 			local working = {
@@ -15867,6 +16893,12 @@ In "notes", say in one or two short sentences what you changed.]]
 				write_file = "Writing a file…", open_file = "Opening a file…", music = "Using Music…",
 				change_setting = "Changing a setting…", system_action = "Waiting for you…", copy_to_clipboard = "Copying…",
 				youtube = "Opening YouTube…", start_timer = "Setting a timer…",
+				lyric_studio = function(input)
+					local action = type(input) == "table" and input.action
+					return if action == "clean_up" then "Cleaning up the lyrics…"
+						elseif action == "find_covers" or action == "publish" then "Waiting for you in Lyric Studio…"
+						else "Using Lyric Studio…"
+				end,
 			}
 
 			local function systemPrompt(useTools, useWeb)
@@ -15876,7 +16908,8 @@ In "notes", say in one or two short sentences what you changed.]]
 						.. macGameName() .. "\". The user opened you from Spotlight's Ask. It's " .. now .. ". The user is "
 						.. player.DisplayName .. " (@" .. player.Name .. ").",
 					"",
-					if useTools then "You can see and use this macOS with your tools: open apps (Finder, Notes, Chat, Terminal, Music, YouTube, Timer, System Settings), play YouTube videos, Shorts and live streams, set timers, arrange windows, list, search, read, write and open files in the executor's workspace folder (what Finder shows), play music, change settings and copy text. When the user asks you to do something on the computer, do it with the tools, then say briefly what you did. For questions you can answer yourself, just answer."
+					if useTools then "You can see and use this macOS with your tools: open apps (Finder, Notes, Chat, Terminal, Music, Lyric Studio, YouTube, Timer, System Settings), play YouTube videos, Shorts and live streams, set timers, arrange windows, list, search, read, write and open files in the executor's workspace folder (what Finder shows), play music, work on songs' lyrics and covers in Lyric Studio, change settings and copy text. When the user asks you to do something on the computer, do it with the tools, then say briefly what you did. For questions you can answer yourself, just answer."
+						.. "\n\nLyric Studio: when the user asks you to fix or clean up a song's lyrics (or says the lines look wrong), use lyric_studio: status shows the open song's lines, clean_up fixes them, and save keeps the result (save after cleaning up unless the user wants to check first; they can press Undo Clean Up before saving). Lines that run two sung phrases together, split a phrase in the middle, or have misheard words need a clean up; Auto-Sync's lines (straight from Whisper) always do. For covers, find_covers lets the user pick one; you can't pick for them. publish uploads to the public GitHub repo for everyone, so only use it when the user asks to publish or upload; they confirm in Lyric Studio's Upload panel."
 						else "The user has turned off your access to the desktop, so you can only answer.",
 					"",
 					if useWeb then "You can search the web for anything current or that you're unsure of; the card shows the sites you cite." else "You can't search the web.",
@@ -15900,6 +16933,15 @@ In "notes", say in one or two short sentences what you changed.]]
 				for i = #windows, 1, -1 do
 					local win = windows[i]
 					if win.app == "music" and not win.closed and win.control then
+						return win
+					end
+				end
+				return nil
+			end
+			local function lyricsWindow()
+				for i = #windows, 1, -1 do
+					local win = windows[i]
+					if win.app == "lyrics" and not win.closed and win.lyrics then
 						return win
 					end
 				end
@@ -15934,6 +16976,11 @@ In "notes", say in one or two short sentences what you changed.]]
 				local music = musicWindow()
 				local status = if music then music.control("status") else nil
 				table.insert(out, "Music: " .. (if status and status.track then (if status.playing then "playing \"" else "paused on \"") .. status.track .. "\"" else "not playing"))
+				local studio = lyricsWindow()
+				if studio then
+					local ok, brief = pcall(studio.lyrics.brief)
+					table.insert(out, "Lyric Studio: " .. (if ok then brief else "open"))
+				end
 				local listed = 0
 				for i = #windows, 1, -1 do
 					local win = windows[i]
@@ -16090,6 +17137,7 @@ In "notes", say in one or two short sentences what you changed.]]
 					if not win then
 						error("Music didn't open", 0)
 					end
+					ask.workOn(win)
 					local status, problem = win.control(command, input.song)
 					if not status then
 						error(problem, 0)
@@ -16166,6 +17214,71 @@ In "notes", say in one or two short sentences what you changed.]]
 					openApp("youtube", {query = query, kind = kind, autoplay = input.play == true})
 					return "Opened YouTube on “" .. query .. "”" .. (if input.play == true then " and started the top result (if the helper is running)." else "."),
 						(if input.play == true then "Playing “" else "Searched YouTube for “") .. query .. "”"
+				elseif name == "lyric_studio" then
+					local action = tostring(input.action)
+					local win = lyricsWindow()
+					if not win then
+						openApp("lyrics")
+						win = lyricsWindow()
+					end
+					if not win then
+						error("Lyric Studio didn't open", 0)
+					end
+					if win.minimized then
+						win.restore()
+					else
+						focusWindow(win)
+					end
+					ask.workOn(win)
+					local studio = win.lyrics
+					if action == "status" then
+						return studio.status(), "Looked at Lyric Studio"
+					elseif action == "open_song" then
+						local title, problem = studio.open(input.song)
+						if not title then
+							error(problem, 0)
+						end
+						return "Opened “" .. title .. "”.\n" .. studio.status(), "Opened “" .. title .. "” in Lyric Studio"
+					elseif action == "clean_up" then
+						local summary, problem = studio.cleanUp(input.note)
+						if not summary then
+							error(problem, 0)
+						end
+						return summary .. "\nNot saved yet (save keeps it). The lines now:\n" .. studio.lines(80), "Cleaned up the lyrics"
+					elseif action == "save" then
+						local saved, problem = studio.save()
+						if not saved then
+							error(problem, 0)
+						end
+						return saved, "Saved the lyrics"
+					elseif action == "find_covers" or action == "publish" then
+						local result = nil
+						local function done(text)
+							result = tostring(text or "")
+						end
+						local started, problem
+						if action == "find_covers" then
+							started, problem = studio.findCovers(input.query, input.target == "category", input.category, done)
+						else
+							started, problem = studio.publish(done)
+						end
+						if not started then
+							error(problem, 0)
+						end
+						-- The panel is in the window, under Spotlight, so Spotlight gets
+						-- out of the way (it comes back with the answer)
+						closeSpotlight()
+						while result == nil and not ask.stopped and alive and not win.closed do
+							task.wait(0.1)
+						end
+						if result == nil then
+							result = if win.closed then "Lyric Studio was closed." else "Stopped before the user chose."
+						end
+						local line = if action == "find_covers" then (if result:find("saved a cover") then "Saved a cover" else "Showed covers to choose from")
+							else (if result:find("^Uploaded") then "Uploaded to GitHub" else "Upload: not done")
+						return result, line
+					end
+					error("Unknown Lyric Studio action: " .. action, 0)
 				end
 				error("There's no tool called " .. tostring(name), 0)
 			end
@@ -16271,7 +17384,8 @@ In "notes", say in one or two short sentences what you changed.]]
 							if ask.stopped then
 								ok, result = false, "The user stopped this."
 							else
-								ask.status = working[use.name] or "Working…"
+								local label = working[use.name]
+								ask.status = if type(label) == "function" then label(use.input) else label or "Working…"
 								changed()
 								ok, result, line = pcall(runTool, use.name, use.input)
 								if ok then
@@ -16381,6 +17495,7 @@ In "notes", say in one or two short sentences what you changed.]]
 					ask.status = ""
 					ask.lastActivity = os.clock()
 					setGlow(false)
+					ask.doneWorking()
 					changed()
 					-- If Spotlight was closed meanwhile, it comes back with the answer
 					if alive and root.Visible and not spotlight and not ask.endTurn then

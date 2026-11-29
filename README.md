@@ -325,10 +325,27 @@ Python:
   line, and use **Start Here**, **− 0.1 s** and **+ 0.1 s** to move the chosen
   line's start. **+ Line** adds one where the song is.
 - **Save** writes `<song>.lyrics.json` next to the song, and Music shows it.
+- **Cover** (or click the cover) picks the song's picture. If it isn't square,
+  drag it to choose the part that shows (or press Center). Save crops that
+  square into `<song> cover-<id>.png` (512 × 512) next to the song and names it
+  in the category's `info.json`. Each save is a new file because Roblox keeps
+  showing a file's old picture, and the cover it replaces is deleted (only ones
+  Lyric Studio made).
+- **Find Covers…** (in Cover) looks up album covers on iTunes and Deezer (no
+  key needed) for the song's title and artist, or whatever you type, and shows
+  them to choose from. The one you pick goes into the square like any picture.
+- Click a **category's name** in the sidebar to give the category a cover the
+  same way. It's saved as `cover-<id>.png` in the category's folder and named
+  in its `info.json`; songs without a cover of their own show it.
+- **Ask** (Spotlight's Claude) can work in Lyric Studio too: tell it to clean up
+  the open song's lyrics, save them, find covers (you still choose one), or
+  publish the song. A rainbow ring goes round the window while Ask works in
+  it. Publishing only opens the Upload panel: nothing goes to GitHub until you
+  press Upload.
 
 **Upload** (the music repo's owner only) puts the song, its lyrics and its
-cover in this repo's `music/` folder and adds it to the category's
-`info.json`, in one commit. It only shows for the Roblox account in
+covers (its own, and the category's if Lyric Studio made it) in this repo's
+`music/` folder and adds them to the category's `info.json`, in one commit. It only shows for the Roblox account in
 `MUSIC_REPO_OWNER` (coolui.lua), and it needs a GitHub token that can write
 to the repo (a fine-grained token with Contents: Read and write), kept in
 `coolui_assets/github_token.txt` and only sent to GitHub. Without that token
