@@ -1,7 +1,7 @@
 {
  "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
- "version": "203d75a11e0e4227bed4827e92f5049c6716bab7",
- "commit": "0d2e8d13e27fd15d3c6c392e4f970c143d9908fe",
+ "version": "721653249442b33d2a17776b7f3311c768f4c638",
+ "commit": "2997dda144b13df9f576f66d60a36e1136391856",
  "files": [
   {
    "path": "dance/Carl Dance.lyrics.json",
@@ -44,9 +44,19 @@
    "size": 112013
   },
   {
+   "path": "donutsmp/Dr Coconut Official Song!.lyrics.json",
+   "sha": "bfe6734e39a2bcefe38511cd6da3a80d5c0e75da",
+   "size": 1324
+  },
+  {
+   "path": "donutsmp/Dr Coconut Official Song!.mp3",
+   "sha": "ca714c59ee1ea2ac8a55ebeda5ae456f094cfb32",
+   "size": 1392045
+  },
+  {
    "path": "donutsmp/info.json",
-   "sha": "30556c5f6c79f2e8805295b42f0a171e4942d0d0",
-   "size": 421
+   "sha": "139f99e002f353f394ad3f33a8bfd5c5c5e4f9b3",
+   "size": 537
   },
   {
    "path": "donutsmp/Jettism Pull The Trap cover-5af07d.png",
