@@ -1,7 +1,7 @@
 {
  "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
- "version": "5e97abad5f38e41490c7243d9554a0e94de00808",
- "commit": "e7aa658f4c9be98f10cac233654639ae086bead9",
+ "version": "2004697e9674117856b17af3b43c71fcc4eb2f7a",
+ "commit": "d8146ee8fc1abc05ceed26ace4ddbf3088085fae",
  "files": [
   {
    "path": "dance/Carl Dance.lyrics.json",
@@ -45,8 +45,8 @@
   },
   {
    "path": "donutsmp/info.json",
-   "sha": "a11c5430f0914b3c7cfe3d648b93f3f84be77fdb",
-   "size": 260
+   "sha": "d84da1dc3d2753d6be47b223150c44a81ea3fed5",
+   "size": 436
   },
   {
    "path": "donutsmp/Jettism Pull The Trap cover-5af07d.png",
@@ -62,6 +62,21 @@
    "path": "donutsmp/Jettism Pull The Trap.mp3",
    "sha": "f9b36bb02d35fbd68f5de77a5043e0907d77185f",
    "size": 2403885
+  },
+  {
+   "path": "donutsmp/LoadFC Is A Scammer Song cover-c4ceb6.png",
+   "sha": "c94fd117f238a4d5861b82bc6700d321007feb42",
+   "size": 787072
+  },
+  {
+   "path": "donutsmp/LoadFC Is A Scammer Song.lyrics.json",
+   "sha": "3e0ef4a5dcd0f1b66f034863f2841a2c4f0a328d",
+   "size": 7047
+  },
+  {
+   "path": "donutsmp/LoadFC Is A Scammer Song.mp3",
+   "sha": "b8b215e0c66514246cc0c3ac15309dd92d2b0322",
+   "size": 6767085
   },
   {
    "path": "fun/I'm A Gummy Bear cover-bde7ca.png",
