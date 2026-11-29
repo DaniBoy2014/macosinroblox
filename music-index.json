@@ -1,7 +1,7 @@
 {
  "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
- "version": "721653249442b33d2a17776b7f3311c768f4c638",
- "commit": "2997dda144b13df9f576f66d60a36e1136391856",
+ "version": "c0298ce4429c4565b54b8fa59432c5c2734bdbf9",
+ "commit": "6a37e5b8492d9216a8dd26da55ad5fcb4198a35a",
  "files": [
   {
    "path": "dance/Carl Dance.lyrics.json",
@@ -104,13 +104,13 @@
    "size": 6075885
   },
   {
-   "path": "fun/I'm A Gummy Bear cover-bde7ca.png",
-   "sha": "5defee4c8cd46e9ca75f9dc990ed672985e37a4e",
+   "path": "fun/I'm A Gummy Bear cover-513ee8.png",
+   "sha": "273f181f0be6735539cb0fb013e812e56a3c2738",
    "size": 787072
   },
   {
    "path": "fun/I'm A Gummy Bear.lyrics.json",
-   "sha": "027e9fec4ff1810e408bced02d92b61968fbabe3",
+   "sha": "484d3f7ba501baedb4320e2f6eb3d6d7bf04b7e5",
    "size": 6491
   },
   {
@@ -120,8 +120,8 @@
   },
   {
    "path": "fun/info.json",
-   "sha": "165df2f45559fdac2cfe828ba2cf9afe4e782592",
-   "size": 465
+   "sha": "162dbdebab4e30274f59fc64a3ed9fd26c1e29ea",
+   "size": 517
   },
   {
    "path": "fun/Tiktok Ranters Disstrack cover-76638a.png",
