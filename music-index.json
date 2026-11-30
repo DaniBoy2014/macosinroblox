@@ -1,7 +1,7 @@
 {
  "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
- "version": "c0298ce4429c4565b54b8fa59432c5c2734bdbf9",
- "commit": "6a37e5b8492d9216a8dd26da55ad5fcb4198a35a",
+ "version": "e520b96962bd1b755d1811792b02959a8f9fdc6c",
+ "commit": "5c5a1267cd3addf57b8341c791b315b161735acf",
  "files": [
   {
    "path": "dance/Carl Dance.lyrics.json",
@@ -120,8 +120,23 @@
   },
   {
    "path": "fun/info.json",
-   "sha": "162dbdebab4e30274f59fc64a3ed9fd26c1e29ea",
-   "size": 517
+   "sha": "1d5e22e652d690259b9505145f255d9e77cd91c0",
+   "size": 738
+  },
+  {
+   "path": "fun/Roblox CEO (David Baszucki) Diss Track cover-4a6ece.png",
+   "sha": "dc9c41e4dc8e7538ce5409318ea261e59f446f6d",
+   "size": 787072
+  },
+  {
+   "path": "fun/Roblox CEO (David Baszucki) Diss Track.lyrics.json",
+   "sha": "ec20bb78d4aeb393a49a35a2617a99eaced3e8d2",
+   "size": 8558
+  },
+  {
+   "path": "fun/Roblox CEO (David Baszucki) Diss Track.mp3",
+   "sha": "d2af0983c58af3992f915592c9281ab8381c37cc",
+   "size": 7201965
   },
   {
    "path": "fun/Tiktok Ranters Disstrack cover-76638a.png",
