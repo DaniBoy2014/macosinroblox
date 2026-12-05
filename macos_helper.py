@@ -14,6 +14,9 @@ own PC can reach it. It does three things:
   then the public Invidious and Piped servers.
 - Battery and Wi-Fi: the menu bar, Control Center and System Settings show
   your PC's real battery and network (Wi-Fi name and signal, or Ethernet).
+- Wireless devices: the Batteries widget shows the charge of your headphones,
+  mouse or keyboard. Logitech devices come from Logitech G HUB (when it's
+  running); Bluetooth devices from Windows (or ioreg on a Mac, upower on Linux).
 - Safari: a real web browser. It runs Microsoft Edge (or Google Chrome)
   hidden, with its own profile in "Browser profile" next to this file, and
   shows its pages in the game; your clicks, scrolling and typing go back to it.
@@ -60,7 +63,7 @@ except ImportError:
     Image = None
 
 HOST, PORT = "127.0.0.1", 8765
-VERSION = 3
+VERSION = 4
 AUDIO_SEGMENT = 10  # seconds of sound per mp3 file (a video)
 LIVE_SEGMENT = 5  # the same for a live stream, which can only be watched once a file is finished
 LIVE_BEHIND = LIVE_SEGMENT + 2  # so a live stream plays this many seconds behind the newest picture
@@ -908,7 +911,162 @@ def system_status():
         if status_cache["value"] is None or time.time() - status_cache["at"] > 3:
             status_cache["value"] = {"battery": battery_status(), "network": network_status()}
             status_cache["at"] = time.time()
-        return status_cache["value"]
+        return dict(status_cache["value"], devices=devices_status())
+
+
+# ---------- Wireless devices: headphones, mice, keyboards ----------
+# For the Batteries widget. Logitech G HUB knows its devices' batteries (a
+# headset on a LIGHTSPEED receiver, say) and answers on a local WebSocket;
+# Windows knows Bluetooth devices' batteries; a Mac lists them with ioreg and
+# Linux with upower. They're read in the background (G HUB every 15 seconds,
+# the rest every minute) while the game keeps asking, so /status never waits.
+
+GHUB_URL = "ws://127.0.0.1:9010/"
+GHUB_KINDS = {"HEADSET": "headphones", "MOUSE": "mouse", "KEYBOARD": "keyboard", "GAMEPAD": "gamepad",
+              "STEERING_WHEEL": "gamepad", "SPEAKER": "speaker", "MICROPHONE": "mic"}
+# DEVPKEY_Bluetooth_Battery, and the key Windows sets True while a device is connected
+BLUETOOTH_SCRIPT = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$devices = @(Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match '^(BTHENUM|BTHLE)\\' })
+$found = @()
+if ($devices.Count -gt 0) {
+  foreach ($property in Get-PnpDeviceProperty -InstanceId $devices.InstanceId -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2') {
+    if ($null -eq $property.Data) { continue }
+    $device = $devices | Where-Object { $_.InstanceId -eq $property.InstanceId } | Select-Object -First 1
+    $connected = (Get-PnpDeviceProperty -InstanceId $property.InstanceId -KeyName '{83DA6326-97A6-4088-9453-A1923F573B29} 15').Data
+    $found += [pscustomobject]@{ name = $device.FriendlyName; percent = [int]$property.Data; connected = $connected; class = [string]$device.Class }
+  }
+}
+ConvertTo-Json -Compress -InputObject @($found)
+"""
+devices_state = {"ghub": [], "ghub_at": 0, "other": [], "other_at": 0, "asked": 0, "thread": None}
+devices_lock = threading.Lock()
+
+
+def device_kind(name, hint=""):
+    """headphones, mouse, keyboard, gamepad, speaker or device, from a name (and a class or type)"""
+    text = f"{name} {hint}".lower()
+    for kind, words in (("headphones", ("headphone", "headset", "earbud", "buds", "airpods", "audio", "hands-free", "wh-", "wf-")),
+                        ("mouse", ("mouse", "trackpad", "mx master", "mx anywhere")),
+                        ("keyboard", ("keyboard",)), ("gamepad", ("controller", "gamepad", "joystick", "xbox", "dualsense")),
+                        ("speaker", ("speaker", "soundbar"))):
+        if any(word in text for word in words):
+            return kind
+    return "device"
+
+
+def ghub_devices():
+    """Logitech G HUB's devices that report a battery ([] when G HUB isn't running)."""
+    try:
+        connection = WebSocket(GHUB_URL, {"Sec-WebSocket-Protocol": "json", "Origin": "file://"}, timeout=2)
+    except (OSError, ConnectionError):
+        return []
+    found = []
+    try:
+        connection.sock.settimeout(3)
+
+        def ask(path):
+            connection.send(json.dumps({"msgId": path, "verb": "GET", "path": path}))
+            while True:  # (G HUB says hello first, and may send other news)
+                message = json.loads(connection.receive())
+                if message.get("msgId") == path:
+                    ok = (message.get("result") or {}).get("code") == "SUCCESS"
+                    return (message.get("payload") or {}) if ok else None
+
+        for info in (ask("/devices/list") or {}).get("deviceInfos") or []:
+            if info.get("state") != "ACTIVE" or not info.get("id"):
+                continue
+            battery = ask(f"/battery/{info['id']}/state")
+            percent = battery.get("percentage") if battery else None
+            if not isinstance(percent, (int, float)):
+                continue  # (a wired device, or one that's switched off)
+            hours = battery.get("mileage")
+            found.append({
+                "name": info.get("givenName") or info.get("displayName") or "Logitech device",
+                "kind": GHUB_KINDS.get(info.get("deviceType"), device_kind(info.get("displayName") or "")),
+                "percent": max(0, min(100, int(percent))), "charging": bool(battery.get("charging")),
+                "hours_left": hours if isinstance(hours, (int, float)) and battery.get("batteryMileageSupport") == "MILEAGE_SUPPORTED" else None,
+                "via": info.get("displayConnectionType") or info.get("connectionType") or "Logitech",
+            })
+    except (OSError, ConnectionError, ValueError):
+        pass
+    finally:
+        connection.close()
+    return found
+
+
+def other_devices():
+    """Bluetooth devices (Windows), Bluetooth accessories (Mac) or upower's devices (Linux) with a battery."""
+    found = []
+    if os.name == "nt":
+        text = run_quiet(["powershell", "-NoProfile", "-NonInteractive", "-Command", BLUETOOTH_SCRIPT], timeout=20).strip()
+        try:
+            listing = json.loads(text) if text else []
+        except ValueError:
+            listing = []
+        seen = set()
+        for item in listing if isinstance(listing, list) else [listing]:
+            if not isinstance(item, dict) or item.get("connected") is False or not isinstance(item.get("percent"), int):
+                continue
+            # (a device has a node per service: "WH-1000XM4 Hands-Free AG", "WH-1000XM4 Avrcp Transport")
+            name = re.sub(r"\s+(hands-free( ag)?( audio)?|avrcp transport|stereo|a2dp.*)$", "", str(item.get("name") or "Bluetooth device"), flags=re.I)
+            if name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            found.append({"name": name, "kind": device_kind(name, item.get("class") or ""), "percent": max(0, min(100, item["percent"])),
+                          "charging": False, "hours_left": None, "via": "Bluetooth"})
+    elif sys.platform == "darwin":
+        name = None
+        for line in run_quiet(["ioreg", "-r", "-l", "-k", "BatteryPercent"], timeout=8).splitlines():
+            product = re.search(r'"Product" = "(.+)"', line)
+            if product:
+                name = product.group(1)
+            percent = re.search(r'"BatteryPercent" = (\d+)', line)
+            if percent and name:
+                found.append({"name": name, "kind": device_kind(name), "percent": int(percent.group(1)), "charging": False,
+                              "hours_left": None, "via": "Bluetooth"})
+                name = None
+    else:
+        for path in run_quiet(["upower", "-e"]).split():
+            if "battery_BAT" in path or "line_power" in path or "DisplayDevice" in path:
+                continue  # (the PC's own battery and charger)
+            fields = {}
+            for line in run_quiet(["upower", "-i", path]).splitlines():
+                key, _, value = line.partition(":")
+                fields.setdefault(key.strip(), value.strip())
+            percent = re.match(r"(\d+)", fields.get("percentage", ""))
+            if percent:
+                name = fields.get("model") or fields.get("native-path") or "Device"
+                found.append({"name": name, "kind": device_kind(name, path), "percent": int(percent.group(1)),
+                              "charging": fields.get("state") == "charging", "hours_left": None, "via": "Bluetooth"})
+    return found
+
+
+def devices_reader():
+    while time.time() - devices_state["asked"] < 60:  # (stops once the game stops asking)
+        now = time.time()
+        if now - devices_state["ghub_at"] >= 15:
+            devices_state["ghub"], devices_state["ghub_at"] = ghub_devices(), now
+        if now - devices_state["other_at"] >= 60:
+            try:
+                devices_state["other"] = other_devices()
+            except Exception as error:
+                log("couldn't read the Bluetooth devices:", short_error(error))
+            devices_state["other_at"] = time.time()
+        time.sleep(1)
+    with devices_lock:
+        devices_state["thread"] = None
+
+
+def devices_status():
+    """[{name, kind, percent, charging, hours_left, via}], as last read (and keeps them being read)"""
+    with devices_lock:
+        devices_state["asked"] = time.time()
+        if devices_state["thread"] is None:
+            devices_state["thread"] = threading.Thread(target=devices_reader, daemon=True)
+            devices_state["thread"].start()
+    return devices_state["ghub"] + devices_state["other"]
 
 
 # ---------- Safari: a real browser, shown in the game ----------
@@ -977,15 +1135,16 @@ def page_url(text):
 
 
 class WebSocket:
-    """Just enough of a WebSocket client for the DevTools protocol."""
+    """Just enough of a WebSocket client for the DevTools protocol (and G HUB's)."""
 
-    def __init__(self, url):
+    def __init__(self, url, headers=None, timeout=10):
         parts = urlparse(url)
-        self.sock = socket.create_connection((parts.hostname, parts.port), timeout=10)
+        self.sock = socket.create_connection((parts.hostname, parts.port), timeout=timeout)
         key = base64.b64encode(os.urandom(16)).decode()
         path = parts.path + ("?" + parts.query if parts.query else "")
+        extra = "".join(f"{name}: {value}\r\n" for name, value in (headers or {}).items())
         self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {parts.hostname}:{parts.port}\r\nUpgrade: websocket\r\n"
-                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n").encode())
         self.buffer = bytearray()
         while b"\r\n\r\n" not in self.buffer:
             chunk = self.sock.recv(4096)
@@ -1402,7 +1561,7 @@ browser = Browser()
 # ---------- HTTP ----------
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "CooluiMacHelper/3"
+    server_version = "CooluiMacHelper/4"
 
     def log_message(self, *args):
         pass
@@ -1627,7 +1786,7 @@ def main():
         sys.exit(f"Something is already using port {PORT}: is the helper already running in another window?")
     server.daemon_threads = True
     log(f"PC helper for macOS in Roblox is running at http://{HOST}:{PORT}")
-    log("It shows your battery and Wi-Fi, plays YouTube and runs Safari.")
+    log("It shows your battery, Wi-Fi and wireless devices, plays YouTube and runs Safari.")
     log(f"YouTube downloads go to {DOWNLOADS}")
     log("Leave this window open while you use macOS. Press Ctrl+C to stop.")
     try:

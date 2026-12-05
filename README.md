@@ -31,7 +31,9 @@ screen with Liquid Glass, then a desktop:
   ripple of light spreading through it, and you can ask follow-ups from its
   bottom row. Claude can search the web and use the desktop: open apps,
   arrange windows, read, write and open files in the workspace, play music and
-  change settings (Sleep, Restart and Shut Down still ask you first)
+  change settings (Sleep, Restart and Shut Down still ask you first). Ask has
+  its own sounds: one when you send a question, one when Claude starts working
+  on it (searching or using the desktop), and one when the answer comes
 - Wi-Fi and battery menus in Liquid Glass. With the PC helper running (see
   below) they show your PC's real battery (level, charging, time left; none
   on a desktop PC, like a desktop Mac) and network (the Wi-Fi network's name
@@ -54,6 +56,21 @@ screen with Liquid Glass, then a desktop:
   you put each one is remembered), onto a folder to put them inside, or onto
   the Trash. Finder does the same with right-clicks and its New Folder button,
   and the File menu has them all
+- widgets on the desktop, in Liquid Glass with the glass's bending rim at
+  their borders (rendered once on the wallpaper, drawn live over the 3D scene):
+  - **Clock**: an analog dial with a sweeping second hand; the medium one adds
+    the day, the time and the date.
+  - **Batteries**: rings showing the charge of your PC's battery and your
+    wireless devices: headphones, mice, keyboards and controllers, over
+    Bluetooth or a USB receiver like Logitech's LIGHTSPEED (one device shows
+    its name, charge and hours left). Needs the PC helper (see below).
+    Click it for System Settings > Battery.
+
+  Right-click the desktop for **Edit Widgets…**: a gallery to add Clock or
+  Batteries, small or medium, with a − on each widget to remove it. Drag a
+  widget to move it (where it is is remembered), or right-click it for Small,
+  Medium and Remove Widget. To begin with there's a Clock and Batteries in the
+  top left
 - a real Trash: Move to Trash puts things in `coolui_assets/Trash` and
   remembers where they came from. In Finder's Trash, right-click for **Put
   Back** or **Delete Immediately**, or press Empty (also File > Empty Trash)
@@ -126,10 +143,14 @@ assets/fonts/OFL.txt              Inter's license (must stay next to the font)
 assets/sounds/startup_chime.wav   the startup chime (startup screen)
 assets/sounds/volume_mount.wav    the log-in sound
 assets/sounds/boop.mp3            the notification sound (every banner)
+assets/sounds/breeze.mp3          the banner when macOS connects to the PC helper
+assets/sounds/ask_loading.mp3     Ask: a question is sent
+assets/sounds/ask_generating.mp3  Ask: Claude starts working on it
+assets/sounds/ask_responding.mp3  Ask: the answer comes
 music/                            the music library everyone gets (see below)
   lofi/info.json, fun/info.json, dance/info.json
 lyricstudio/                      Lyric Studio: syncs lyrics and adds songs to your Music (runs on your PC)
-macos_helper.py                   the PC helper: YouTube, Safari, battery and Wi-Fi (runs on your PC)
+macos_helper.py                   the PC helper: YouTube, Safari, battery, Wi-Fi and devices (runs on your PC)
 youtube_helper.py                 the old name: it just starts macos_helper.py
 ```
 
@@ -439,7 +460,17 @@ What it does:
   and the network from `netsh`; macOS and Linux work too). On Ethernet the
   menu bar shows the Ethernet icon. The Wi-Fi switch hides while it's on,
   since it can't turn your PC's Wi-Fi off. A banner says when macOS connects
-  to the helper (with your network and battery) and when it loses it.
+  to the helper (with your network and battery, and the Breeze sound) and when
+  it loses it.
+- **Wireless devices**: the Batteries widget shows the charge of your
+  headphones, mouse, keyboard or controller. Logitech devices (a headset on a
+  LIGHTSPEED receiver, say) come from Logitech G HUB, which has to be running:
+  the helper asks it on its local port (9010), with the hours left too.
+  Bluetooth devices come from Windows itself (the charge Windows shows in
+  Settings > Bluetooth), or `ioreg` on a Mac and `upower` on Linux. The helper
+  reads them in the background (G HUB every 15 seconds, Bluetooth every
+  minute) only while macOS keeps asking. Devices that don't report a charge
+  to Windows or G HUB can't be shown.
 - **Pictures**: Lyric Studio sends it pictures that are too big for Roblox to
   crop (over 1024 pixels a side), or WebPs and GIFs, to shrink into a JPEG or
   PNG.

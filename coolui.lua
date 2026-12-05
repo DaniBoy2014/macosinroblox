@@ -1678,6 +1678,28 @@ local function saveMacSettings()
 	end)
 end
 
+-- ---------- Dev hooks (testing only) ----------
+-- Set getgenv().cooluiDev before running coolui (true, or a table of
+-- options) and it publishes macDev, a handle into macOS, as
+-- getgenv().cooluiDevHandle, and loads the test library from the workspace
+-- (coolui_debug/dev/init.lua, which isn't part of this repo) as
+-- getgenv().__dev. The flag is used up by that one start. Options:
+--   skipLoader   straight to macOS, as if Load macOS were clicked at once
+--   skipStartup  no startup screen
+--   skipLock     the first lock screen unlocks itself (through the same
+--                submit as pressing Enter)
+-- Without the flag none of it runs: macDev is an empty table nothing reads.
+local macDev = {options = {}}
+pcall(function()
+	local flag = getgenv().cooluiDev
+	if flag == true or type(flag) == "table" then
+		macDev.on = true
+		macDev.options = if type(flag) == "table" then flag else {}
+		getgenv().cooluiDev = nil
+		getgenv().cooluiDevHandle = macDev
+	end
+end)
+
 -- Ask (Spotlight) talks to Claude with the user's own API key. It's kept in
 -- a file of its own in the executor's workspace (not in settings.json), only
 -- ever sent to Anthropic, and never shown in full.
@@ -2157,9 +2179,16 @@ end
 
 -- System sounds, from the asset repo (assets/sounds/): the startup chime
 -- plays on the startup screen, the log-in sound when you unlock the desktop,
--- and the boop with every notification banner. Saved next to the other
--- assets, so Music doesn't list them as songs.
-local macSounds = {startup = "startup_chime.wav", login = "volume_mount.wav", notify = "boop.mp3"}
+-- the boop with every notification banner (Breeze when the PC helper
+-- connects), and Ask's three: when a question is sent, when Claude starts
+-- working on it, and when the answer comes. Saved next to the other assets,
+-- so Music doesn't list them as songs.
+local macSounds = {
+	startup = "startup_chime.wav", login = "volume_mount.wav", notify = "boop.mp3", sync = "breeze.mp3",
+	askLoading = "ask_loading.mp3", askGenerating = "ask_generating.mp3", askResponding = "ask_responding.mp3",
+}
+-- The ones macOS works without (a missing one is just quiet)
+macSounds.optional = {macSounds.notify, macSounds.sync, macSounds.askLoading, macSounds.askGenerating, macSounds.askResponding}
 function macSounds.get(fileName, force)
 	local path = MACOS_FOLDER .. "/sound_" .. fileName
 	if force or not isfile(path) then
@@ -2175,12 +2204,29 @@ function macSounds.get(fileName, force)
 	end
 	return macCustomAsset(path)
 end
--- Plays one without waiting (downloading it first if it isn't saved yet)
+-- Plays one without waiting (downloading it first if it isn't saved yet).
+-- Returns a handle whose stop(fade) cuts it off, or fades it out over `fade` s.
 function macSounds.play(fileName, volume)
+	local handle = {stopped = false}
+	function handle.stop(fade)
+		handle.stopped = true
+		local sound = handle.sound
+		if sound and sound.Parent then
+			if fade then
+				TweenService:Create(sound, TweenInfo.new(fade), {Volume = 0}):Play()
+				game:GetService("Debris"):AddItem(sound, fade)
+			else
+				sound:Destroy()
+			end
+		end
+	end
 	task.spawn(function()
 		local ok, id = pcall(macSounds.get, fileName)
 		if not ok then
 			warn("[coolui] couldn't play " .. fileName .. ": " .. tostring(id))
+			return
+		end
+		if handle.stopped then
 			return
 		end
 		local sound = Instance.new("Sound")
@@ -2188,12 +2234,14 @@ function macSounds.play(fileName, volume)
 		sound.SoundId = id
 		sound.Volume = volume or 0.5
 		sound.Parent = game:GetService("SoundService")
+		handle.sound = sound
 		sound:Play()
 		sound.Ended:Once(function()
 			sound:Destroy()
 		end)
 		game:GetService("Debris"):AddItem(sound, 15)
 	end)
+	return handle
 end
 
 -- ---------- Wallpaper ----------
@@ -3777,9 +3825,32 @@ local function showMacLockScreen(session, boot)
 	TweenService:Create(dateLabel, settle, {Position = dateHome}):Play()
 	TweenService:Create(glassClock, settle, {Position = UDim2.fromScale(0, 0)}):Play()
 
+	-- (dev hooks: unlock without typing. The password goes in as if it had
+	-- been typed, then the same submit as pressing Enter runs.)
+	local lockHooks = {}
+	function lockHooks.unlock()
+		if not unlocked then
+			table.clear(typed)
+			for _, code in utf8.codes(if MACOS_PASSWORD ~= "" then MACOS_PASSWORD else "dev") do
+				table.insert(typed, utf8.char(code))
+			end
+			setMasked()
+			submitPassword()
+		end
+		return unlocked
+	end
+	macDev.lockScreen = lockHooks
+	if macDev.options.skipLock and not macDev.skippedLock then
+		macDev.skippedLock = true -- (only the first: lock() must stay locked)
+		task.defer(lockHooks.unlock)
+	end
+
 	repeat
 		task.wait()
 	until unlocked or not gui.Parent
+	if macDev.lockScreen == lockHooks then
+		macDev.lockScreen = nil
+	end
 
 	-- Unlock: the lock screen lifts away and the wallpaper eases forward; the
 	-- desktop then settles it back as the menu bar and Dock slide in
@@ -4609,6 +4680,7 @@ local function createMacSession(assets, fromStartupScreen)
 		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = player:WaitForChild("PlayerGui"),
 	})
 	local session = {gui = gui, assets = assets, mode = loadMacBackgroundChoice(), fadeTime = 0.45}
+	macDev.session = session
 	local listeners = {}
 	session.wall = buildMacWallpaper(gui, assets.glow, assets.wallpaper)
 	session.wallScale = macNew("UIScale", {Parent = session.wall})
@@ -6231,10 +6303,11 @@ local function rebuildMacAssets(report)
 			end
 		end, true)
 	end})
-	for i, name in ipairs({macSounds.startup, macSounds.login, macSounds.notify}) do
-		table.insert(jobs, {string.format("Downloading sound %d/3", i), name, function()
-			if name == macSounds.notify then
-				-- (a missing boop only makes banners quiet)
+	local soundNames = {macSounds.startup, macSounds.login, table.unpack(macSounds.optional)}
+	for i, name in ipairs(soundNames) do
+		table.insert(jobs, {string.format("Downloading sound %d/%d", i, #soundNames), name, function()
+			if table.find(macSounds.optional, name) then
+				-- (a missing boop only makes banners quiet, a missing Ask sound Ask)
 				pcall(macSounds.get, name, true)
 			else
 				macSounds.get(name, true)
@@ -7606,6 +7679,8 @@ local function createMacDesktop(session)
 	-- The desktop's icons (filled in further down): makeNew(kind),
 	-- selected() and rename(), like a Finder window's
 	local desktopFiles = {}
+	-- The desktop's widgets (see Widgets): their live glass, redrawn with the Dock's
+	local desktopWidgets = {glasses = {}}
 	local standardMenus = {
 		{"File", function()
 			-- New things go in the front Finder window's folder, else on the desktop
@@ -8074,7 +8149,7 @@ local function createMacDesktop(session)
 					else "Ethernet",
 				if type(battery) == "table" then "battery " .. macBatteryText(battery) .. (if battery.charging then ", charging" else "") else "no battery",
 			}
-			notify({app = "settings", title = "Connected to your PC", text = table.concat(parts, " · ") .. ". Safari and YouTube are ready."})
+			notify({app = "settings", title = "Connected to your PC", text = table.concat(parts, " · ") .. ". Safari and YouTube are ready.", sound = macSounds.sync})
 		else
 			notify({app = "settings", title = "Lost the PC helper", text = "Battery, Wi-Fi, Safari and YouTube need macos_helper.py running."})
 		end
@@ -16800,6 +16875,7 @@ In "notes", say in one or two short sentences what you changed.]]
 	do
 		local ICON_W, ICON_H = 92, 100
 		local iconLayer = macNew("Frame", {Name = "DesktopIcons", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 1, Parent = root})
+		desktopFiles.layer = iconLayer
 		-- (its empty part takes right-clicks, and clicks that deselect)
 		local backdrop = macButton(iconLayer, {Size = UDim2.fromScale(1, 1), ZIndex = 1})
 		local icons = {} -- path -> {entry, button, label, highlight}
@@ -17009,6 +17085,11 @@ In "notes", say in one or two short sentences what you changed.]]
 					refresh()
 				end},
 				"-",
+				{"Edit Widgets…", function()
+					if desktopWidgets.edit then
+						desktopWidgets.edit()
+					end
+				end},
 				{"Change Wallpaper…", function()
 					openApp("settings", {pane = "Wallpaper"})
 				end},
@@ -17199,6 +17280,776 @@ In "notes", say in one or two short sentences what you changed.]]
 		refresh()
 	end
 
+	-- ---------- Widgets ----------
+	-- macOS's desktop widgets, in Liquid Glass: Clock (an analog dial; the
+	-- medium one adds the time and date) and Batteries (the PC's battery and
+	-- its wireless devices', like Logitech or Bluetooth headphones, from the
+	-- PC helper). Drag one to move it; right-click for its size, Remove Widget
+	-- and Edit Widgets… (also on the desktop's right-click menu), which opens a
+	-- gallery to add more. The glass is like the Dock's (rendered once on the
+	-- wallpaper, drawn live over the 3D scene), with its lensing rim at the
+	-- borders. Where they are is kept in macSettings.widgets.
+	do
+		local SIZES = {small = Vector2.new(158, 158), medium = Vector2.new(338, 158)}
+		local RADIUS = 24
+		local GAP = 16
+		local ORANGE = Color3.fromRGB(255, 159, 10)
+		local GREEN, RED = Color3.fromRGB(48, 209, 88), Color3.fromRGB(255, 69, 58)
+		local DEVICE_ICONS = {
+			headphones = "rbxassetid://10723406165", mouse = "rbxassetid://10734898592",
+			keyboard = "rbxassetid://10723416765", gamepad = "rbxassetid://10723395215",
+			speaker = "rbxassetid://10734965419", mic = "rbxassetid://10734888864",
+			laptop = I.laptop, device = "rbxassetid://10709776655", -- (Lucide "bluetooth")
+		}
+		local CHARGING_ICON = "rbxassetid://10709774068" -- Lucide "battery-charging"
+		-- Clear glass on the wallpaper: a lensing rim about as wide as the
+		-- Dock's, a light frost, and darkened a little so white text stays readable
+		local CLEAR_GLASS = {
+			thickness = 0.16, refraction = 2.1, aberration = 0.22,
+			frost = 0.05,
+			tint = Color3.fromRGB(16, 16, 20), tintAlpha = 0.14,
+			fresnelSize = 0.07, fresnelHardness = 0.4, fresnelIntensity = 0.45,
+			glareSize = 0.14, glareHardness = 0.4, glareIntensity = 0.85,
+			glareConvergence = 0.9, glareOpposite = 0.5, glareAngle = -50,
+		}
+		-- Over the bright 3D sky: frosted (light, or dark in Dark appearance), like the menus
+		local FROSTED_GLASS = table.clone(CLEAR_GLASS)
+		FROSTED_GLASS.frost = 0.1
+		FROSTED_GLASS.tintAlpha = 0.45
+		-- (half a gradient opaque, half see-through: a battery ring's arc)
+		local HALF = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.5, 0),
+			NumberSequenceKeypoint.new(0.5001, 1), NumberSequenceKeypoint.new(1, 1),
+		})
+
+		local layer = macNew("Frame", {Name = "Widgets", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 2, Parent = desktopFiles.layer or root})
+		local widgets = {} -- {record, frame, content, ui, ...}
+		local gallery = nil -- Edit Widgets' gallery, while it's open
+		local drag = nil -- {widget, start (mouse), origin (points), moved}
+
+		local function records()
+			if type(macSettings.widgets) ~= "table" then
+				-- (to begin with: a Clock and Batteries in the top left)
+				macSettings.widgets = {
+					{kind = "clock", size = "small", x = 20, y = D.menuHeight + 14},
+					{kind = "batteries", size = "small", x = 20 + SIZES.small.X + GAP, y = D.menuHeight + 14},
+				}
+				saveMacSettings()
+			end
+			return macSettings.widgets
+		end
+		local function sizeOf(record)
+			return SIZES[record.size] or SIZES.small
+		end
+		-- The top of the free desktop: under the menu bar, and under Roblox's
+		-- own buttons in the top left while they're showing
+		local function topLimit()
+			local inset = 0
+			if not macTopBar.hidden then
+				pcall(function()
+					inset = game:GetService("GuiService"):GetGuiInset().Y / s
+				end)
+			end
+			return math.max(D.menuHeight, inset)
+		end
+		-- Inside the desktop, between the menu bar (and Roblox's buttons) and the Dock
+		local function clampSpot(x, y, size)
+			local top = topLimit() + 6
+			return math.clamp(math.round(x), 4, math.max(4, screenW - size.X - 4)),
+				math.clamp(math.round(y), top, math.max(top, dockTop() - size.Y - 6))
+		end
+		-- Roblox can pass a click on a window down to what's under it
+		local function underWindow()
+			local mouse = UserInputService:GetMouseLocation()
+			for _, win in ipairs(windows) do
+				if not win.closed and not win.minimized and win.frame.Visible and win.frame.Parent and pointIn(win.frame, mouse) then
+					return true
+				end
+			end
+			return false
+		end
+
+		-- What the glass is here and now: "clear" (rendered on the wallpaper),
+		-- "frosted" (live over the 3D scene) or "plain" (a dark frosted fill,
+		-- over a wallpaper picture of your own)
+		local function glassStyle()
+			if session.mode == "wallpaper" and not assets.wallpaper and assets.glow ~= nil then
+				return "clear"
+			elseif session.mode == "scene" and macSky ~= nil then
+				return "frosted"
+			end
+			return "plain"
+		end
+		-- Text and icon colors: white on clear glass (dark where what's behind
+		-- is bright) and on the dark fill, dark on light frosted glass. (Shades
+		-- off the palette's, so switching appearance leaves them alone.)
+		local function inkFor(style, bright)
+			local dark = if style == "frosted" then appearance ~= "dark" elseif style == "clear" then bright else false
+			if dark then
+				return {ink = Color3.fromRGB(28, 28, 30), soft = Color3.fromRGB(84, 84, 90), track = 0.84}
+			end
+			return {ink = Color3.new(1, 1, 1), soft = Color3.fromRGB(226, 226, 232), track = 0.78}
+		end
+
+		-- ---- Clock ----
+		-- An analog dial like macOS's Clock widget: numbers, minute ticks, the
+		-- day, hour and minute hands and an orange second hand that sweeps.
+		-- Returns tick(now) to move the hands.
+		local function dial(parent, diameter, x, y)
+			local r = diameter / 2
+			local face = macNew("Frame", {
+				BackgroundColor3 = C.surface, BorderSizePixel = 0, Position = UDim2.fromOffset(x, y),
+				Size = UDim2.fromOffset(diameter, diameter), ZIndex = 5, Parent = parent,
+			})
+			macCorner(face, UDim.new(0.5, 0))
+			for i = 0, 59 do
+				if i % 5 ~= 0 then
+					local a, d = math.rad(i * 6), r - 6
+					macNew("Frame", {
+						BackgroundColor3 = C.inkSoft, BackgroundTransparency = 0.3, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
+						Position = UDim2.fromOffset(r + math.sin(a) * d, r - math.cos(a) * d), Size = UDim2.fromOffset(1, 4),
+						Rotation = i * 6, ZIndex = 6, Parent = face,
+					})
+				end
+			end
+			for hour = 1, 12 do
+				local a, d = math.rad(hour * 30), r - 16
+				macLabel(face, tostring(hour), math.round(diameter * 0.125), Enum.FontWeight.SemiBold, C.ink, {
+					AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(r + math.sin(a) * d, r - math.cos(a) * d),
+					Size = UDim2.fromOffset(26, 20), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 6,
+				})
+			end
+			local day = macLabel(face, "", math.round(diameter * 0.085), Enum.FontWeight.Bold, C.inkSoft, {
+				AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(r, r - diameter * 0.2), Size = UDim2.fromOffset(60, 14),
+				TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 6,
+			})
+			-- A hand turns about the dial's middle: it's the top half of a holder
+			-- twice its length (plus a tail past the middle), and the holder turns
+			local function hand(length, width, color, tail, z)
+				local holder = macNew("Frame", {
+					BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(r, r),
+					Size = UDim2.fromOffset(width, 2 * length), ZIndex = z, Parent = face,
+				})
+				local bar = macNew("Frame", {
+					BackgroundColor3 = color, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, length + tail), ZIndex = z, Parent = holder,
+				})
+				macCorner(bar, UDim.new(0.5, 0))
+				return holder
+			end
+			local hourHand = hand(r * 0.5, 5, C.ink, 3, 7)
+			local minuteHand = hand(r * 0.76, 3.5, C.ink, 3, 8)
+			local secondHand = hand(r * 0.84, 1.5, ORANGE, r * 0.2, 9)
+			local cap = macNew("Frame", {
+				BackgroundColor3 = C.ink, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(r, r),
+				Size = UDim2.fromOffset(9, 9), ZIndex = 10, Parent = face,
+			})
+			macCorner(cap, UDim.new(0.5, 0))
+			local pin = macNew("Frame", {
+				BackgroundColor3 = ORANGE, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(5, 5), ZIndex = 11, Parent = cap,
+			})
+			macCorner(pin, UDim.new(0.5, 0))
+			local lastDay = nil
+			return function(now)
+				local t = now:ToLocalTime()
+				local seconds = t.Second + t.Millisecond / 1000
+				local minutes = t.Minute + seconds / 60
+				secondHand.Rotation = seconds * 6
+				minuteHand.Rotation = minutes * 6
+				hourHand.Rotation = (t.Hour % 12 + minutes / 60) * 30
+				if t.Day ~= lastDay then
+					lastDay = t.Day
+					day.Text = now:FormatLocalTime("ddd", "en-us"):upper()
+				end
+			end
+		end
+
+		local CONTENT = {}
+		CONTENT.clock = function(content, record, colors)
+			local size = sizeOf(record)
+			local diameter = size.Y - 28
+			local turn = dial(content, diameter, 14, 14)
+			local texts = nil
+			if record.size == "medium" then
+				-- and beside it, the day, the time and the date
+				local left = 14 + diameter + 22
+				local width = size.X - left - 14
+				texts = {
+					macLabel(content, "", 15, Enum.FontWeight.SemiBold, colors.ink, {Position = UDim2.fromOffset(left, 28), Size = UDim2.fromOffset(width, 20), ZIndex = 5}),
+					macLabel(content, "", 42, Enum.FontWeight.Bold, colors.ink, {Position = UDim2.fromOffset(left, 50), Size = UDim2.fromOffset(width, 50), RichText = true, ZIndex = 5}),
+					macLabel(content, "", 15, Enum.FontWeight.Medium, colors.soft, {Position = UDim2.fromOffset(left, 104), Size = UDim2.fromOffset(width, 20), ZIndex = 5}),
+				}
+			end
+			local lastSecond = nil
+			return {tick = function()
+				local now = DateTime.now()
+				turn(now)
+				if texts and now.UnixTimestamp ~= lastSecond then
+					lastSecond = now.UnixTimestamp
+					texts[1].Text = now:FormatLocalTime("dddd", "en-us")
+					texts[2].Text = now:FormatLocalTime("h:mm", "en-us") .. '<font size="17"> ' .. now:FormatLocalTime("A", "en-us") .. "</font>"
+					texts[3].Text = now:FormatLocalTime("MMMM D", "en-us")
+				end
+			end}
+		end
+
+		-- ---- Batteries ----
+		-- The PC's battery (if it has one) and every wireless device the PC
+		-- helper finds with a battery: nil and why when there's nothing to show
+		local function deviceList()
+			local status = macHelper.status
+			if not status then
+				return nil, "helper"
+			end
+			local list = {}
+			if type(status.battery) == "table" and tonumber(status.battery.percent) then
+				table.insert(list, {name = "This PC", kind = "laptop", percent = tonumber(status.battery.percent), charging = status.battery.charging == true})
+			end
+			if type(status.devices) ~= "table" then
+				return list, "old" -- (a helper from before devices)
+			end
+			for _, device in ipairs(status.devices) do
+				if type(device) == "table" and tonumber(device.percent) then
+					table.insert(list, {
+						name = tostring(device.name or "Device"), kind = if DEVICE_ICONS[device.kind] then device.kind else "device",
+						percent = math.clamp(tonumber(device.percent), 0, 100), charging = device.charging == true, hours = tonumber(device.hours_left),
+					})
+				end
+			end
+			return list, nil
+		end
+		-- A battery ring: a faint track, and an arc from 12 o'clock clockwise.
+		-- The arc is two halves, each a circle's outline clipped to one side of
+		-- the ring with a half-see-through gradient turned to where it ends.
+		-- Returns the ring and set(fraction, color).
+		local function ring(parent, diameter, thickness, colors, position)
+			local holder = macNew("Frame", {BackgroundTransparency = 1, Position = position, Size = UDim2.fromOffset(diameter, diameter), ZIndex = 5, Parent = parent})
+			local inner = diameter - 2 * thickness
+			local function circle(into, x, color, transparency)
+				local shape = macNew("Frame", {
+					BackgroundTransparency = 1, Position = UDim2.fromOffset(x, thickness), Size = UDim2.fromOffset(inner, inner), ZIndex = 5, Parent = into,
+				})
+				macCorner(shape, UDim.new(0.5, 0))
+				return macNew("UIStroke", {Color = color, Transparency = transparency, Thickness = thickness, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = shape})
+			end
+			circle(holder, thickness, colors.ink, colors.track)
+			local halves = {}
+			for i = 1, 2 do
+				local clip = macNew("Frame", {
+					BackgroundTransparency = 1, ClipsDescendants = true, Position = UDim2.fromOffset(if i == 1 then diameter / 2 else 0, 0),
+					Size = UDim2.fromOffset(diameter / 2, diameter), ZIndex = 5, Parent = holder,
+				})
+				local stroke = circle(clip, if i == 1 then thickness - diameter / 2 else thickness, GREEN, 0)
+				halves[i] = {stroke = stroke, gradient = macNew("UIGradient", {Transparency = HALF, Parent = stroke})}
+			end
+			return holder, function(fraction, color)
+				local angle = math.clamp(fraction, 0, 1) * 360
+				halves[1].gradient.Rotation = math.clamp(angle, 0, 180)
+				halves[2].gradient.Rotation = math.clamp(angle, 180, 360)
+				for i, half in ipairs(halves) do
+					half.stroke.Color = color
+					half.stroke.Enabled = angle > (i - 1) * 180
+				end
+			end
+		end
+		CONTENT.batteries = function(content, record, colors)
+			local size = sizeOf(record)
+			local medium = record.size == "medium"
+			local function slot(device, diameter, thickness, iconSize, x, y)
+				local holder, set = ring(content, diameter, thickness, colors, UDim2.fromOffset(x, y))
+				if not device then
+					set(0, GREEN)
+					return
+				end
+				set(device.percent / 100, if device.percent <= 20 and not device.charging then RED else GREEN)
+				macImage(holder, DEVICE_ICONS[device.kind], iconSize, colors.ink, {
+					AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 6,
+				})
+				if device.charging then
+					-- (a green badge with a bolt at the top of the ring)
+					local badge = macNew("Frame", {
+						BackgroundColor3 = GREEN, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0, thickness / 2),
+						Size = UDim2.fromOffset(16, 16), ZIndex = 7, Parent = holder,
+					})
+					macCorner(badge, UDim.new(0.5, 0))
+					macImage(badge, CHARGING_ICON, 11, Color3.new(1, 1, 1), {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 8})
+				end
+			end
+			local function paint()
+				content:ClearAllChildren()
+				local list, problem = deviceList()
+				if not list or #list == 0 then
+					macImage(content, I.battery, 30, colors.ink, {
+						AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0, size.Y / 2 - 22), ImageTransparency = 0.25, ZIndex = 5,
+					})
+					macLabel(content, if problem == "helper" then "Run the PC helper to see your devices"
+						elseif problem == "old" then "Update the PC helper to see your devices"
+						else "No wireless devices with a battery", 12, Enum.FontWeight.Medium, colors.soft, {
+						AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, size.Y / 2), Size = UDim2.new(1, -32, 0, 34),
+						TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 5,
+					})
+					return
+				end
+				if not medium and #list == 1 then
+					-- One device: a big ring, its name and its charge
+					local device = list[1]
+					slot(device, 86, 8, 34, (size.X - 86) / 2, 14)
+					macLabel(content, device.name, 12, Enum.FontWeight.Medium, colors.soft, {
+						Position = UDim2.fromOffset(12, 104), Size = UDim2.fromOffset(size.X - 24, 15),
+						TextXAlignment = Enum.TextXAlignment.Center, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 5,
+					})
+					macLabel(content, math.round(device.percent) .. "%" .. (if device.hours and not device.charging then '<font size="13"> · ' .. math.round(device.hours) .. " h</font>" else ""), 22, Enum.FontWeight.Bold, colors.ink, {
+						Position = UDim2.fromOffset(12, 119), Size = UDim2.fromOffset(size.X - 24, 26), RichText = true,
+						TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 5,
+					})
+				elseif not medium then
+					-- Up to four rings, two by two
+					for i = 1, 4 do
+						local col, row = (i - 1) % 2, (i - 1) // 2
+						slot(list[i], 56, 6, 22, 14 + col * 65 + 4.5, 14 + row * 65 + 4.5)
+					end
+				else
+					-- Up to four in a row, each with its charge and name
+					local cell = (size.X - 28) / 4
+					for i = 1, 4 do
+						local device = list[i]
+						local x = 14 + (i - 1) * cell
+						slot(device, 62, 7, 24, x + (cell - 62) / 2, 18)
+						if device then
+							macLabel(content, math.round(device.percent) .. "%", 18, Enum.FontWeight.SemiBold, colors.ink, {
+								Position = UDim2.fromOffset(x, 88), Size = UDim2.fromOffset(cell, 22), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 5,
+							})
+							macLabel(content, device.name, 12, Enum.FontWeight.Medium, colors.soft, {
+								Position = UDim2.fromOffset(x + 2, 111), Size = UDim2.fromOffset(cell - 4, 32), TextWrapped = true,
+								TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Top, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 5,
+							})
+						end
+					end
+				end
+			end
+			paint()
+			return {refresh = paint}
+		end
+
+		-- ---- The glass ----
+		local function dropGlass(widget)
+			if widget.live then
+				desktopWidgets.glasses[widget.live] = nil
+				widget.live.destroy()
+				widget.live = nil
+			end
+		end
+		-- Sets a widget's glass and contents up for the background, place and
+		-- appearance now (on the next frame, once it's laid out)
+		local function restyle(widget)
+			widget.generation = (widget.generation or 0) + 1
+			local generation = widget.generation
+			task.spawn(function()
+				RunService.RenderStepped:Wait()
+				if widget.generation ~= generation or not widget.frame.Parent or not alive or screenW <= 0 then
+					return
+				end
+				local record = widget.record
+				local size = sizeOf(record)
+				local x, y = clampSpot(record.x, record.y, size)
+				widget.frame.Position = UDim2.fromOffset(x, y)
+				widget.frame.Size = UDim2.fromOffset(size.X, size.Y)
+				local style = glassStyle()
+				local opts = table.clone(if style == "frosted" then FROSTED_GLASS else CLEAR_GLASS)
+				opts.cornerRadius = RADIUS * s
+				if style == "frosted" then
+					opts.tint = if appearance == "dark" then Color3.fromRGB(30, 30, 34) else Color3.fromRGB(246, 246, 248)
+				end
+				dropGlass(widget)
+				local bright = false
+				local ok, problem = true, nil
+				if style == "clear" then
+					ok, problem = pcall(function()
+						local screen = gui.AbsoluteSize
+						local x0, y0 = math.round(x * s), math.round(y * s)
+						local w, h = math.max(2, math.round(size.X * s)), math.max(2, math.round(size.Y * s))
+						local path = string.format("%s/glass_v%d_widget_%dx%d_%dx%d_%d_%d.png", MACOS_FOLDER, MAC_GLASS_VERSION, screen.X, screen.Y, w, h, x0, y0)
+						if not isfile(path) then
+							ensureMacFolder()
+							writefile(path, renderMacGlassPng(x0, y0, w, h, macSamplerFor(screen.X, screen.Y), opts))
+						end
+						-- (the one for where it was is no use now)
+						if widget.bakedFile and widget.bakedFile ~= path then
+							pcall(delfile, widget.bakedFile)
+						end
+						widget.bakedFile = path
+						widget.baked.Image = macCustomAsset(path)
+						bright = backdropBrightness(x0, y0, w, h) > 0.6
+					end)
+				elseif style == "frosted" then
+					ok, problem = pcall(function()
+						widget.rim.Image = bakeMacGlassRim("widget", size.X * s, size.Y * s, opts)
+						local live = createMacLiveGlass(widget.livePane, opts)
+						live.enabled = true
+						widget.live = live
+						desktopWidgets.glasses[live] = true
+					end)
+					-- The live glass draws the bare sky, but near the top the sky is
+					-- darkened by the shade under the menu bar: copy that part of it
+					local keypoints = {}
+					for i = 0, 10 do
+						table.insert(keypoints, NumberSequenceKeypoint.new(i / 10, shadeAt(y + size.Y * i / 10)))
+					end
+					widget.shadeCopy.BackgroundColor3 = shade.BackgroundColor3
+					widget.shadeGradient.Transparency = NumberSequence.new(keypoints)
+				end
+				if not ok then
+					warn("[coolui] widget glass failed: " .. tostring(problem))
+					style = "plain"
+				end
+				widget.style = style
+				widget.baked.ImageTransparency = if style == "clear" then 0 else 1
+				widget.livePane.ImageTransparency = if style == "frosted" then 0 else 1
+				widget.rim.ImageTransparency = if style == "frosted" then 0 else 1
+				widget.tint.BackgroundColor3 = opts.tint
+				widget.tint.BackgroundTransparency = if style == "frosted" then 1 - opts.tintAlpha else 1
+				widget.shadeCopy.BackgroundTransparency = if style == "frosted" then 0 else 1
+				widget.frame.BackgroundTransparency = if style == "plain" then 0.3 else 1
+				widget.outline.Transparency = if style == "plain" then 0.82 else 1
+				widget.content:ClearAllChildren()
+				local built, ui = pcall(CONTENT[record.kind], widget.content, record, inkFor(style, bright))
+				widget.ui = if built then ui else nil
+				if not built then
+					warn("[coolui] widget failed: " .. tostring(ui))
+				end
+			end)
+		end
+		local function restyleAll()
+			for _, widget in ipairs(widgets) do
+				restyle(widget)
+			end
+		end
+
+		-- ---- On the desktop ----
+		local openGallery, removeWidget
+		local function addBadge(widget)
+			if widget.badge then
+				return
+			end
+			local badge = macButton(widget.frame, {
+				AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(10, 10), Size = UDim2.fromOffset(24, 24),
+				BackgroundColor3 = C.menu, BackgroundTransparency = 0, ZIndex = 9,
+			})
+			macCorner(badge, UDim.new(0.5, 0))
+			macStroke(badge, C.line, 0.78, 1)
+			macImage(badge, I.minus, 14, C.ink, {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 10})
+			badge.MouseButton1Click:Connect(function()
+				removeWidget(widget)
+			end)
+			widget.badge = badge
+		end
+		local function build(record)
+			local size = sizeOf(record)
+			local frame = macButton(layer, {
+				Name = "Widget", Position = UDim2.fromOffset(record.x, record.y), Size = UDim2.fromOffset(size.X, size.Y),
+				BackgroundColor3 = Color3.fromRGB(24, 24, 28), BackgroundTransparency = 1, ZIndex = 3,
+			})
+			macCorner(frame, RADIUS)
+			local widget = {record = record, frame = frame}
+			widget.outline = macStroke(frame, Color3.new(1, 1, 1), 1, 1)
+			widget.baked = macNew("ImageLabel", {Name = "Glass", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ImageTransparency = 1, ZIndex = 1, Parent = frame})
+			widget.livePane = macNew("ImageLabel", {Name = "LiveGlass", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ImageTransparency = 1, ZIndex = 1, Parent = frame})
+			macCorner(widget.livePane, RADIUS)
+			widget.shadeCopy = macNew("Frame", {BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), ZIndex = 2, Parent = frame})
+			macCorner(widget.shadeCopy, RADIUS)
+			widget.shadeGradient = macNew("UIGradient", {Rotation = 90, Parent = widget.shadeCopy})
+			widget.tint = macNew("Frame", {BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), ZIndex = 2, Parent = frame})
+			macCorner(widget.tint, RADIUS)
+			widget.rim = macNew("ImageLabel", {Name = "Rim", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ImageTransparency = 1, ZIndex = 3, Parent = frame})
+			widget.content = macNew("Frame", {Name = "Content", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 4, Parent = frame})
+			frame.MouseButton1Down:Connect(function()
+				if not underWindow() then
+					drag = {widget = widget, start = UserInputService:GetMouseLocation(), origin = Vector2.new(frame.Position.X.Offset, frame.Position.Y.Offset), moved = false}
+				end
+			end)
+			frame.MouseButton2Click:Connect(function()
+				if underWindow() then
+					return
+				end
+				local function resizeTo(name)
+					record.size = name
+					saveMacSettings()
+					restyle(widget)
+				end
+				showContextMenu({
+					{"Small", if record.size ~= "small" then function()
+						resizeTo("small")
+					end else nil},
+					{"Medium", if record.size ~= "medium" then function()
+						resizeTo("medium")
+					end else nil},
+					"-",
+					{"Edit Widgets…", function()
+						openGallery()
+					end},
+					"-",
+					{"Remove Widget", function()
+						removeWidget(widget)
+					end},
+				})
+			end)
+			table.insert(widgets, widget)
+			return widget
+		end
+		function removeWidget(widget)
+			local list = records()
+			local at = table.find(list, widget.record)
+			if at then
+				table.remove(list, at)
+			end
+			saveMacSettings()
+			at = table.find(widgets, widget)
+			if at then
+				table.remove(widgets, at)
+			end
+			widget.generation = (widget.generation or 0) + 1
+			dropGlass(widget)
+			if widget.bakedFile then
+				pcall(delfile, widget.bakedFile)
+			end
+			local scale = macNew("UIScale", {Parent = widget.frame})
+			tween(scale, 0.18, {Scale = 0.6}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+			task.delay(0.18, function()
+				widget.frame:Destroy()
+			end)
+		end
+		-- The first free spot for a new widget, packed from the top left
+		local function freeSpot(size)
+			local xs, ys = {20}, {topLimit() + 14}
+			for _, other in ipairs(widgets) do
+				local o = sizeOf(other.record)
+				table.insert(xs, other.record.x + o.X + GAP)
+				table.insert(ys, other.record.y + o.Y + GAP)
+			end
+			table.sort(xs)
+			table.sort(ys)
+			for _, y in ipairs(ys) do
+				for _, x in ipairs(xs) do
+					local fits = x + size.X <= screenW - 110 and y + size.Y <= dockTop() - 6
+					for _, other in ipairs(widgets) do
+						local o = sizeOf(other.record)
+						if fits and x < other.record.x + o.X + GAP and other.record.x < x + size.X + GAP
+							and y < other.record.y + o.Y + GAP and other.record.y < y + size.Y + GAP then
+							fits = false
+						end
+					end
+					if fits then
+						return x, y
+					end
+				end
+			end
+			return clampSpot(20, topLimit() + 14, size)
+		end
+		local function addWidget(kind, sizeName)
+			local x, y = freeSpot(SIZES[sizeName])
+			local record = {kind = kind, size = sizeName, x = x, y = y}
+			table.insert(records(), record)
+			saveMacSettings()
+			local widget = build(record)
+			restyle(widget)
+			if gallery then
+				addBadge(widget)
+			end
+			local scale = macNew("UIScale", {Scale = 0.8, Parent = widget.frame})
+			tween(scale, 0.35, {Scale = 1}, Enum.EasingStyle.Back)
+			task.delay(0.4, function()
+				scale:Destroy()
+				-- (live glass is measured from its size on screen, so again at full size)
+				if widget.style == "frosted" then
+					restyle(widget)
+				end
+			end)
+		end
+
+		-- Dragging (a click without moving opens what it's about)
+		connect(UserInputService.InputChanged, function(input)
+			if not drag or input.UserInputType ~= Enum.UserInputType.MouseMovement then
+				return
+			end
+			local delta = (UserInputService:GetMouseLocation() - drag.start) / s
+			if not drag.moved and delta.Magnitude < 4 then
+				return
+			end
+			drag.moved = true
+			local x, y = clampSpot(drag.origin.X + delta.X, drag.origin.Y + delta.Y, sizeOf(drag.widget.record))
+			drag.widget.frame.Position = UDim2.fromOffset(x, y)
+			drag.widget.frame.ZIndex = 5
+		end)
+		connect(UserInputService.InputEnded, function(input)
+			if not drag or input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+				return
+			end
+			local current = drag
+			drag = nil
+			local widget = current.widget
+			widget.frame.ZIndex = 3
+			if not current.moved then
+				if widget.record.kind == "batteries" and not gallery then
+					openApp("settings", {pane = "Battery"})
+				end
+				return
+			end
+			local p = widget.frame.Position
+			widget.record.x, widget.record.y = p.X.Offset, p.Y.Offset
+			saveMacSettings()
+			restyle(widget)
+		end)
+
+		-- ---- Edit Widgets: the gallery ----
+		local function closeGallery()
+			if not gallery then
+				return
+			end
+			local open = gallery
+			gallery = nil
+			for _, widget in ipairs(widgets) do
+				if widget.badge then
+					widget.badge:Destroy()
+					widget.badge = nil
+				end
+			end
+			tween(open.panel, 0.25, {Position = UDim2.new(0.5, 0, 0, D.height + open.panel.Size.Y.Offset)}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+			task.delay(0.25, function()
+				open.panel:Destroy()
+			end)
+		end
+		function openGallery()
+			if gallery or not alive then
+				return
+			end
+			local SCALE = 0.55
+			local cards = {{"clock", "small"}, {"clock", "medium"}, {"batteries", "small"}, {"batteries", "medium"}}
+			local width = 40 + 14 * (#cards - 1)
+			for _, card in ipairs(cards) do
+				width += SIZES[card[2]].X * SCALE
+			end
+			local cardHeight = SIZES.small.Y * SCALE
+			local height = 66 + cardHeight + 34
+			local panel = macNew("Frame", {
+				AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 0, D.height + height), Size = UDim2.fromOffset(width, height),
+				BackgroundColor3 = C.menu, BackgroundTransparency = 0.03, ZIndex = 20, Parent = overlay,
+			})
+			macCorner(panel, 20)
+			macStroke(panel, C.line, 0.86, 1)
+			macLabel(panel, "Widgets", 17, Enum.FontWeight.Bold, C.ink, {Position = UDim2.fromOffset(20, 14), Size = UDim2.fromOffset(200, 22), ZIndex = 21})
+			macLabel(panel, "Click one to add it to the desktop. Drag widgets to move them; − removes one.", 12, Enum.FontWeight.Regular, C.inkSoft, {
+				Position = UDim2.fromOffset(20, 38), Size = UDim2.new(1, -130, 0, 16), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 21,
+			})
+			local done = macButton(panel, {
+				AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -20, 0, 18), Size = UDim2.fromOffset(72, 28),
+				BackgroundColor3 = C.accent, BackgroundTransparency = 0, ZIndex = 21,
+			})
+			macCorner(done, 8)
+			macLabel(done, "Done", 13, Enum.FontWeight.SemiBold, white, {Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 22})
+			done.MouseButton1Click:Connect(closeGallery)
+			gallery = {panel = panel, previews = {}}
+			local x = 20
+			for _, card in ipairs(cards) do
+				local kind, sizeName = card[1], card[2]
+				local size = SIZES[sizeName]
+				local button = macButton(panel, {
+					Position = UDim2.fromOffset(x, 66), Size = UDim2.fromOffset(size.X * SCALE, size.Y * SCALE),
+					BackgroundColor3 = Color3.fromRGB(36, 36, 42), BackgroundTransparency = 0, ZIndex = 21,
+				})
+				macCorner(button, RADIUS * SCALE)
+				local inner = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(size.X, size.Y), ZIndex = 21, Parent = button})
+				macNew("UIScale", {Scale = SCALE, Parent = inner})
+				-- (its own frame: Batteries clears what it's drawn in to repaint)
+				local preview = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 21, Parent = inner})
+				local ok, ui = pcall(CONTENT[kind], preview, {kind = kind, size = sizeName}, inkFor("plain", false))
+				if ok then
+					table.insert(gallery.previews, ui)
+				end
+				macLabel(panel, (if kind == "clock" then "Clock" else "Batteries") .. " · " .. (if sizeName == "small" then "Small" else "Medium"), 12, Enum.FontWeight.Medium, C.ink, {
+					Position = UDim2.fromOffset(x, 66 + size.Y * SCALE + 7), Size = UDim2.fromOffset(size.X * SCALE, 16),
+					TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 21,
+				})
+				button.MouseEnter:Connect(function()
+					button.BackgroundColor3 = Color3.fromRGB(54, 54, 62)
+				end)
+				button.MouseLeave:Connect(function()
+					button.BackgroundColor3 = Color3.fromRGB(36, 36, 42)
+				end)
+				button.MouseButton1Click:Connect(function()
+					addWidget(kind, sizeName)
+				end)
+				x += size.X * SCALE + 14
+			end
+			for _, widget in ipairs(widgets) do
+				addBadge(widget)
+			end
+			tween(panel, 0.4, {Position = UDim2.new(0.5, 0, 0, dockTop() - 12)})
+		end
+		connect(UserInputService.InputBegan, function(input)
+			if gallery and input.KeyCode == Enum.KeyCode.Escape then
+				closeGallery()
+			end
+		end)
+
+		-- The clocks' hands move every frame; Batteries follows the PC helper
+		connect(RunService.RenderStepped, function()
+			if not root.Visible then
+				return
+			end
+			for _, widget in ipairs(widgets) do
+				if widget.ui and widget.ui.tick then
+					widget.ui.tick()
+				end
+			end
+			if gallery then
+				for _, ui in ipairs(gallery.previews) do
+					if ui.tick then
+						ui.tick()
+					end
+				end
+			end
+		end)
+		local stopDevices = macHelper.onChange(function()
+			for _, widget in ipairs(widgets) do
+				if widget.ui and widget.ui.refresh then
+					widget.ui.refresh()
+				end
+			end
+			if gallery then
+				for _, ui in ipairs(gallery.previews) do
+					if ui.refresh then
+						ui.refresh()
+					end
+				end
+			end
+		end)
+		local stopBackdrop = session.onBackground(restyleAll)
+		table.insert(layoutCallbacks, restyleAll)
+		desktopWidgets.edit = openGallery
+		desktopWidgets.closeGallery = closeGallery
+		desktopWidgets.isEditing = function()
+			return gallery ~= nil
+		end
+		desktopWidgets.add = addWidget
+		desktopWidgets.remove = removeWidget
+		desktopWidgets.list = function()
+			return widgets
+		end
+		desktopWidgets.restyle = restyleAll
+		function desktopWidgets.destroy()
+			stopDevices()
+			stopBackdrop()
+			for _, widget in ipairs(widgets) do
+				dropGlass(widget)
+			end
+		end
+		for _, record in ipairs(records()) do
+			if type(record) == "table" and CONTENT[record.kind] and tonumber(record.x) and tonumber(record.y) then
+				build(record)
+			end
+		end
+	end
+
 	-- ---------- Notifications ----------
 	-- A banner in the top right, like macOS's: an app's icon, a title and a
 	-- line of text. It slides in, stays 5 seconds, and clicking it runs
@@ -17208,7 +18059,10 @@ In "notes", say in one or two short sentences what you changed.]]
 		if not alive then
 			return
 		end
-		macSounds.play(macSounds.notify, 0.6)
+		-- (spec.sound: another sound than the boop, or false for none)
+		if spec.sound ~= false then
+			macSounds.play(spec.sound or macSounds.notify, 0.6)
+		end
 		local app = nil
 		for _, candidate in ipairs(MAC_APPS) do
 			if candidate.id == spec.app then
@@ -18658,6 +19512,10 @@ In "notes", say in one or two short sentences what you changed.]]
 						saveMacSettings()
 						macTopBar.set(on)
 						layoutMenuLeft()
+						-- (widgets keep out from under Roblox's buttons while they show)
+						if desktopWidgets.restyle then
+							desktopWidgets.restyle()
+						end
 					end)
 					toggle.button.AnchorPoint = Vector2.new(1, 0.5)
 					toggle.button.Position = UDim2.new(1, -14, 0.5, 0)
@@ -18919,6 +19777,11 @@ In "notes", say in one or two short sentences what you changed.]]
 		end
 		if spotlightGlass and root.Visible then
 			spotlightGlass.update(workspace.CurrentCamera)
+		end
+		if root.Visible then
+			for glass in pairs(desktopWidgets.glasses) do
+				glass.update(workspace.CurrentCamera)
+			end
 		end
 	end)
 
@@ -20894,6 +21757,11 @@ In "notes", say in one or two short sentences what you changed.]]
 					local said = (runs[#runs] or ""):match("^%s*(.-)%s*$")
 					local stop = reply.stop_reason
 					if stop == "tool_use" and #uses > 0 then
+						-- (the first time Claude gets to work on a question: its sound)
+						if not ask.generating then
+							ask.generating = true
+							ask.sound(macSounds.askGenerating)
+						end
 						table.insert(ask.messages, '{"role":"assistant","content":' .. content .. "}")
 						if said ~= "" then
 							note("note", said)
@@ -20979,6 +21847,20 @@ In "notes", say in one or two short sentences what you changed.]]
 				end
 			end
 
+			-- Ask's sounds: one when a question is sent, one when Claude starts
+			-- working on it (with tools), one when the answer comes. Each cuts
+			-- the one before short.
+			local playing = {}
+			function ask.sound(fileName)
+				for _, handle in ipairs(playing) do
+					handle.stop(0.25)
+				end
+				table.clear(playing)
+				if fileName then
+					table.insert(playing, macSounds.play(fileName, 0.45))
+				end
+			end
+
 			function ask.submit(question)
 				question = tostring(question):match("^%s*(.-)%s*$")
 				if ask.busy or question == "" then
@@ -21003,6 +21885,9 @@ In "notes", say in one or two short sentences what you changed.]]
 				local checkpoint = #ask.messages
 				table.insert(ask.messages, '{"role":"user","content":' .. jsonString(question) .. "}")
 				note("question", question)
+				local asked = #ask.transcript
+				ask.generating = false
+				ask.sound(macSounds.askLoading)
 				setGlow(true)
 				task.spawn(function()
 					local ok, err = pcall(converse, key, checkpoint)
@@ -21011,6 +21896,11 @@ In "notes", say in one or two short sentences what you changed.]]
 						rewind(checkpoint)
 						note("error", "Something went wrong: " .. tostring(err))
 					end
+					local answered = false
+					for i = asked + 1, #ask.transcript do
+						answered = answered or ask.transcript[i].kind == "answer"
+					end
+					ask.sound(if answered and not ask.stopped and alive then macSounds.askResponding else nil)
 					ask.busy = false
 					ask.status = ""
 					ask.lastActivity = os.clock()
@@ -21091,6 +21981,9 @@ In "notes", say in one or two short sentences what you changed.]]
 		for _, win in ipairs(windows) do
 			win.paintLights()
 		end
+		if desktopWidgets.restyle then
+			desktopWidgets.restyle()
+		end
 	end
 
 	-- Shows the desktop and waits for Lock Screen, Log Out, Sleep, Restart or
@@ -21162,6 +22055,9 @@ In "notes", say in one or two short sentences what you changed.]]
 		stopListening()
 		stopNetwork()
 		stopHelper()
+		if desktopWidgets.destroy then
+			desktopWidgets.destroy()
+		end
 		macHelper.stop()
 		pcall(function()
 			RunService:UnbindFromRenderStep("coolui_mac_glass")
@@ -21173,7 +22069,32 @@ In "notes", say in one or two short sentences what you changed.]]
 			liveGlass.destroy()
 		end
 		root:Destroy()
+		if macDev.desktop and macDev.desktop.api == desktop then
+			macDev.desktop = nil
+		end
 	end
+
+	-- (dev hooks: the desktop's parts, for the test library. lock() is what
+	-- the Apple menu's Lock Screen does.)
+	macDev.desktop = {
+		api = desktop, root = root, windows = windows, widgets = desktopWidgets, ask = ask,
+		openApp = openApp, notify = notify, showContextMenu = showContextMenu, scale = getScale,
+		lock = function()
+			finish("lock")
+		end,
+		isAlive = function()
+			return alive
+		end,
+		spotlight = {
+			open = function()
+				openSpotlight()
+			end,
+			close = closeSpotlight,
+			isOpen = function()
+				return spotlight ~= nil
+			end,
+		},
+	}
 
 	return desktop
 end
@@ -21322,6 +22243,10 @@ end
 -- closes macOS, so the goodbye screen can fade in over the desktop first.
 -- `startup`: the startup screen (createMacBootScreen) is up, so macOS is built
 -- behind black and the lock screen comes up out of it.
+-- (dev hooks: the parts of macOS that live outside the desktop)
+macDev.settings, macDev.saveSettings = macSettings, saveMacSettings
+macDev.helper, macDev.sounds, macDev.files, macDev.topBar = macHelper, macSounds, macFiles, macTopBar
+
 local function runMacOS(assets, startup)
 	local session = createMacSession(assets, startup ~= nil)
 	if startup then
@@ -21463,7 +22388,9 @@ local function runMacOSLoader()
 			-- First, so the startup chime is ready when the startup screen comes up
 			macSounds.get(macSounds.startup)
 			macSounds.get(macSounds.login)
-			pcall(macSounds.get, macSounds.notify)
+			for _, name in ipairs(macSounds.optional) do
+				pcall(macSounds.get, name)
+			end
 		end},
 		{"Music library", function()
 			-- New songs and categories from the music tree on GitHub
@@ -21566,7 +22493,7 @@ local function runMacOSLoader()
 	local startupShown = false
 	local progress = 0
 	local showStartup = nil
-	if not macSettings.booted or macSettings.startupScreen == true then
+	if (not macSettings.booted or macSettings.startupScreen == true) and not macDev.options.skipStartup then
 		function showStartup()
 			if startup then
 				return
@@ -21595,9 +22522,9 @@ local function runMacOSLoader()
 		if not ok then
 			warn("[coolui] macOS asset '" .. step[1] .. "' failed: " .. tostring(err))
 		end
-		-- Keep each step on screen long enough to read
+		-- Keep each step on screen long enough to read (not when skipping the loader)
 		local elapsed = os.clock() - started
-		if elapsed < 0.5 then
+		if elapsed < 0.5 and not macDev.options.skipLoader then
 			task.wait(0.5 - elapsed)
 		end
 		progress = i / #steps
@@ -21625,7 +22552,7 @@ local function runMacOSLoader()
 
 	status.Text = "Starting macOS"
 	detail.Text = ""
-	task.wait(0.9)
+	task.wait(if macDev.options.skipLoader then 0 else 0.9)
 	TweenService:Create(Spinner, macFadeInfo, {ImageTransparency = 1}):Play()
 	TweenService:Create(status, macFadeInfo, {TextTransparency = 1}):Play()
 	-- The backdrop turns fully opaque: macOS starts under a copy of it, which
@@ -21641,6 +22568,18 @@ local function runMacOSLoader()
 	return runMacOS(assets)
 end
 
+-- (dev hooks: the test library, when the dev flag was set; see Dev hooks)
+if macDev.on then
+	local ok, err = pcall(function()
+		if isfile("coolui_debug/dev/init.lua") then
+			loadstring(readfile("coolui_debug/dev/init.lua"), "=coolui_dev")()
+		end
+	end)
+	if not ok then
+		warn("[coolui] the dev library didn't load: " .. tostring(err))
+	end
+end
+
 -- ==========================================
 -- 5. ANIMATION & TIMING SEQUENCE
 -- ==========================================
@@ -21654,72 +22593,77 @@ local SUCCESS_HIT_TIME = 2.35
 TweenService:Create(background, tweenInfo, {ImageTransparency = 0.1}):Play()
 TweenService:Create(Spinner, tweenInfo, {ImageTransparency = 0}):Play()
 
--- Step B: Wait 4 seconds, then transition from Spinner to Lithora Text
-task.wait(4)
-TweenService:Create(Spinner, tweenInfo, {ImageTransparency = 1}):Play()
-task.wait(0.5)
-
-link.Visible = true
-TweenService:Create(Description, tweenInfo, {TextTransparency = 0.04}):Play()
-
--- Step C: Wait 2 seconds, fade text out and play the loading sound
-task.wait(2)
-TweenService:Create(Description, tweenInfo, {TextTransparency = 1}):Play()
-TweenService:Create(background, tweenInfo, {ImageTransparency = 1}):Play()
-
+-- (dev: skipLoader goes straight on, as if Load macOS were clicked at once:
+-- no intro, no pop-up, no music)
+local skipIntro = macDev.options.skipLoader == true
 local successSound
-if game.SoundService:FindFirstChild("loadingsuccess") then
-	successSound = game.SoundService.loadingsuccess
-	successSound.Volume = 1
-	successSound:Play()
-else
-	successSound = playMusic("loadingsuccess.mp3", 1, false)
-end
-
--- Wait on the sound's own playback position (not a fixed timer) so a slow
--- load can't throw the sync off. The X pop starts early enough that the
--- Y pop begins exactly on the hit.
-local popStartAt = SUCCESS_HIT_TIME - popXOpenInfo.Time
-if successSound then
-	local deadline = os.clock() + popStartAt + 2
-	repeat
-		task.wait()
-	until successSound.TimePosition >= popStartAt or not successSound.Parent or os.clock() > deadline
-else
-	task.wait(popStartAt)
-end
-
--- Step D: UI Popup & Shop Music
 local windowsClosing = false
-Onboarding.Visible = true
-task.spawn(function()
-	tweenWindows(popWindows, "x", popXOpenInfo, 1)
-	-- If a button was clicked during the X pop, leave the close to it
-	if windowsClosing then return end
-	tweenWindows(popWindows, "y", popYOpenInfo, 1)
-end)
+if not skipIntro then
+	-- Step B: Wait 4 seconds, then transition from Spinner to Lithora Text
+	task.wait(4)
+	TweenService:Create(Spinner, tweenInfo, {ImageTransparency = 1}):Play()
+	task.wait(0.5)
 
-task.spawn(function()
-	-- Shop music starts once the loading sound has finished
-	local remaining = 4
-	if successSound and successSound.TimeLength > 0 then
-		remaining = math.max(0, successSound.TimeLength - successSound.TimePosition)
-	end
-	task.wait(remaining)
-	-- Don't start the music if the UI was already closed
-	if not musicEnabled then return end
-	if game.SoundService:FindFirstChild("shopmusic") then
-		game.SoundService.shopmusic.Volume = 1
-		game.SoundService.shopmusic:Play()
+	link.Visible = true
+	TweenService:Create(Description, tweenInfo, {TextTransparency = 0.04}):Play()
+
+	-- Step C: Wait 2 seconds, fade text out and play the loading sound
+	task.wait(2)
+	TweenService:Create(Description, tweenInfo, {TextTransparency = 1}):Play()
+	TweenService:Create(background, tweenInfo, {ImageTransparency = 1}):Play()
+
+	if game.SoundService:FindFirstChild("loadingsuccess") then
+		successSound = game.SoundService.loadingsuccess
+		successSound.Volume = 1
+		successSound:Play()
 	else
-		playMusic("shopmusic.mp3", 1, true)
+		successSound = playMusic("loadingsuccess.mp3", 1, false)
 	end
-end)
+
+	-- Wait on the sound's own playback position (not a fixed timer) so a slow
+	-- load can't throw the sync off. The X pop starts early enough that the
+	-- Y pop begins exactly on the hit.
+	local popStartAt = SUCCESS_HIT_TIME - popXOpenInfo.Time
+	if successSound then
+		local deadline = os.clock() + popStartAt + 2
+		repeat
+			task.wait()
+		until successSound.TimePosition >= popStartAt or not successSound.Parent or os.clock() > deadline
+	else
+		task.wait(popStartAt)
+	end
+
+	-- Step D: UI Popup & Shop Music
+	Onboarding.Visible = true
+	task.spawn(function()
+		tweenWindows(popWindows, "x", popXOpenInfo, 1)
+		-- If a button was clicked during the X pop, leave the close to it
+		if windowsClosing then return end
+		tweenWindows(popWindows, "y", popYOpenInfo, 1)
+	end)
+
+	task.spawn(function()
+		-- Shop music starts once the loading sound has finished
+		local remaining = 4
+		if successSound and successSound.TimeLength > 0 then
+			remaining = math.max(0, successSound.TimeLength - successSound.TimePosition)
+		end
+		task.wait(remaining)
+		-- Don't start the music if the UI was already closed
+		if not musicEnabled then return end
+		if game.SoundService:FindFirstChild("shopmusic") then
+			game.SoundService.shopmusic.Volume = 1
+			game.SoundService.shopmusic:Play()
+		else
+			playMusic("shopmusic.mp3", 1, true)
+		end
+	end)
+end
 
 -- Set to true to run the old slap loader on the Load button instead of macOS.
 local LOAD_BUTTON_RUNS_LOADER = false
 
-local chosenAction = nil
+local chosenAction = if skipIntro then "macos" else nil
 local btn1 = add.MouseButton1Click:Connect(function()
 	chosenAction = if LOAD_BUTTON_RUNS_LOADER then "load" else "macos"
 end)
@@ -21730,7 +22674,9 @@ repeat task.wait() until chosenAction ~= nil
 
 -- Hide Popup: pop closed (Y collapses to a line, then X)
 windowsClosing = true
-popClose(popWindows)
+if not skipIntro then
+	popClose(popWindows)
+end
 Onboarding.Visible = false
 
 local goodbyeShownAt = nil
