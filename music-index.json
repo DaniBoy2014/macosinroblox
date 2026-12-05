@@ -1,7 +1,7 @@
 {
  "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
- "version": "b89889a9a3966d7d8f4e9f1897b1a9bb6fd6c497",
- "commit": "57c011957ab01071301654f0f0fc7821d52f3694",
+ "version": "4c0151ce158f3b317a984d7743c0596361752e6b",
+ "commit": "1b08cd61717d24167a742390589a2b2da3005322",
  "files": [
   {
    "path": "dance/Carl Dance.lyrics.json",
@@ -155,8 +155,8 @@
   },
   {
    "path": "electronic/info.json",
-   "sha": "36d58e17eaabda94d5faa3867141e142ce775ede",
-   "size": 661
+   "sha": "1ba1852a386a73c3a7e6584bdd9ef04e94069e35",
+   "size": 774
   },
   {
    "path": "electronic/Parry Gripp - Last Train to Awesome Town cover-12cb34.png",
@@ -187,6 +187,21 @@
    "path": "electronic/Parry Gripp - Raining Tacos.sound",
    "sha": "8fcaca02e79b514313b8fd4be8efb2e3f85df11b",
    "size": 23
+  },
+  {
+   "path": "electronic/TacoBot 3000 cover-2ed40e.png",
+   "sha": "d5aab737f1c1a2e6c54c3c9bb5e397afb72b1916",
+   "size": 787072
+  },
+  {
+   "path": "electronic/TacoBot 3000.lyrics.json",
+   "sha": "00c5b84e68d82b57a99af594f99d5a93ede987d3",
+   "size": 5695
+  },
+  {
+   "path": "electronic/TacoBot 3000.sound",
+   "sha": "d03af229090ebf24630dee27297fc704e797f161",
+   "size": 24
   },
   {
    "path": "fun/I'm A Gummy Bear cover-513ee8.png",
