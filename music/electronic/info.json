@@ -2,6 +2,10 @@
   "title": "Electronic",
   "description": "",
   "songs": {
+    "TacoBot 3000.sound": {
+      "title": "TacoBot 3000",
+      "cover": "TacoBot 3000 cover-2ed40e.png"
+    },
     "Chicken Nugget Dreamland.sound": {
       "title": "Chicken Nugget Dreamland",
       "artist": "Parry Gripp",
