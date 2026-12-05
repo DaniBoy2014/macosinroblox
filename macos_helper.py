@@ -14,6 +14,9 @@ own PC can reach it. It does three things:
   then the public Invidious and Piped servers.
 - Battery and Wi-Fi: the menu bar, Control Center and System Settings show
   your PC's real battery and network (Wi-Fi name and signal, or Ethernet).
+- Roblox sounds: Roblox only hands most sounds' audio to a signed-in account,
+  but the Roblox app keeps a copy of every sound it plays. Lyric Studio's
+  Auto-Sync gets a sound from that copy (found by its length).
 - Wireless devices: the Batteries widget shows the charge of your headphones,
   mouse or keyboard. Logitech devices come from Logitech G HUB (when it's
   running); Bluetooth devices from Windows (or ioreg on a Mac, upower on Linux).
@@ -63,7 +66,7 @@ except ImportError:
     Image = None
 
 HOST, PORT = "127.0.0.1", 8765
-VERSION = 4
+VERSION = 5
 AUDIO_SEGMENT = 10  # seconds of sound per mp3 file (a video)
 LIVE_SEGMENT = 5  # the same for a live stream, which can only be watched once a file is finished
 LIVE_BEHIND = LIVE_SEGMENT + 2  # so a live stream plays this many seconds behind the newest picture
@@ -1069,6 +1072,129 @@ def devices_status():
     return devices_state["ghub"] + devices_state["other"]
 
 
+# ---------- Roblox's own copy of a sound ----------
+# Roblox's asset server only hands most sounds' audio to a signed-in account,
+# so the game can't download it. The Roblox app itself can play it, though,
+# and keeps a copy of everything it plays: in rbx-storage (behind a short
+# "RBXH" header) and as plain files in Temp\Roblox\sounds. Once macOS has
+# loaded a sound in the game, it asks for the copy whose length matches.
+
+ROBLOX_AUDIO_MAGIC = (b"OggS", b"ID3", b"fLaC", b"RIFF")
+roblox_lengths = {}  # path -> (size, mtime, seconds): ffprobe results, kept
+
+
+def roblox_cache_folders():
+    """Where the Roblox app keeps its copies on this PC."""
+    home, temp = os.path.expanduser("~"), tempfile.gettempdir()
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA", "")
+        folders = [os.path.join(local, "Roblox", "rbx-storage"), os.path.join(temp, "Roblox", "sounds"),
+                   os.path.join(local, "Temp", "Roblox", "sounds")]
+    elif sys.platform == "darwin":
+        folders = [os.path.join(home, "Library", "Roblox", "rbx-storage"), os.path.join(temp, "Roblox", "sounds")]
+    else:  # (Sober, Roblox on Linux)
+        folders = glob.glob(os.path.join(home, ".var", "app", "org.vinegarhq.Sober", "**", "rbx-storage"), recursive=True)
+    return [folder for folder in dict.fromkeys(folders) if os.path.isdir(folder)]
+
+
+def roblox_audio_start(head):
+    """Where the audio starts in a cached file (after the RBXH header), or None if it isn't audio."""
+    if head.startswith(ROBLOX_AUDIO_MAGIC) or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xfa"):
+        return 0
+    if head[:4] != b"RBXH":
+        return None
+    found = [at for at in (head.find(magic, 4) for magic in ROBLOX_AUDIO_MAGIC) if at != -1]
+    if found:
+        return min(found)
+    for sync in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xfa"):  # (an mp3 with no tag)
+        at = head.find(sync, 4)
+        if at != -1:
+            return at
+    return None
+
+
+def roblox_audio_length(path, start, size, mtime):
+    known = roblox_lengths.get(path)
+    if known and known[0] == size and known[1] == mtime:
+        return known[2]
+    text = run_quiet(["ffprobe", "-v", "error", "-skip_initial_bytes", str(start), "-show_entries", "format=duration",
+                      "-of", "default=nw=1:nk=1", path], timeout=10).strip()
+    try:
+        seconds = float(text.splitlines()[0])
+    except (ValueError, IndexError):
+        seconds = None
+    roblox_lengths[path] = (size, mtime, seconds)
+    return seconds
+
+
+def roblox_recent_files(folder, low, high):
+    """rbx-storage's files that size, the 60 most recently used first, from the Roblox
+    app's own index (rbx-storage.db notes when each was last used), or None
+    when there's no index to read."""
+    index = os.path.join(os.path.dirname(folder), "rbx-storage.db")
+    if os.path.basename(folder) != "rbx-storage" or not os.path.isfile(index):
+        return None
+    try:
+        import sqlite3
+        connection = sqlite3.connect("file:" + index.replace("\\", "/") + "?mode=ro", uri=True, timeout=2)
+        try:
+            rows = connection.execute("SELECT lower(hex(id)), size FROM files WHERE content IS NULL AND size BETWEEN ? AND ? "
+                                      "ORDER BY atime DESC LIMIT 60", (int(low), int(high))).fetchall()
+        finally:
+            connection.close()
+    except Exception:
+        return None
+    return [os.path.join(folder, name[:2], name) for name, _ in rows]
+
+
+def roblox_sound(seconds):
+    """(audio bytes, kind) of the copy that's `seconds` long (the most recently used, if several are), or None."""
+    if not shutil.which("ffprobe"):
+        raise RuntimeError("ffprobe (part of ffmpeg) isn't on your PATH, so the helper can't tell Roblox's sounds apart")
+    low, high = seconds * 2500, seconds * 60000 + 4096  # (20 to 480 kbps, plus a header)
+    candidates = []
+    for folder in roblox_cache_folders():
+        recent = roblox_recent_files(folder, low, high)
+        if recent is not None:
+            # (the sound macOS just loaded is at the top)
+            candidates.extend(recent)
+            continue
+        found = []
+        for root, _, names in os.walk(folder):
+            for name in names:
+                path = os.path.join(root, name)
+                try:
+                    info = os.stat(path)
+                except OSError:
+                    continue
+                if low <= info.st_size <= high:
+                    found.append((info.st_mtime, path))
+        found.sort(reverse=True)  # (newest first)
+        candidates.extend(path for _, path in found[:60])
+    tolerance = max(0.3, seconds * 0.003)
+    for path in candidates:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        mtime, size = info.st_mtime, info.st_size
+        try:
+            with open(path, "rb") as handle:
+                start = roblox_audio_start(handle.read(4096))
+        except OSError:
+            continue
+        if start is None:
+            continue
+        length = roblox_audio_length(path, start, size, mtime)
+        if length is not None and abs(length - seconds) <= tolerance:
+            with open(path, "rb") as handle:
+                handle.seek(start)
+                data = handle.read()
+            kind = "audio/ogg" if data[:4] == b"OggS" else "audio/wav" if data[:4] == b"RIFF" else "audio/flac" if data[:4] == b"fLaC" else "audio/mpeg"
+            return data, kind
+    return None
+
+
 # ---------- Safari: a real browser, shown in the game ----------
 # Edge or Chrome runs headless with its own profile. Its pages come over the
 # DevTools protocol as JPEG pictures (only when something changes); they're
@@ -1561,7 +1687,7 @@ browser = Browser()
 # ---------- HTTP ----------
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "CooluiMacHelper/4"
+    server_version = "CooluiMacHelper/5"
 
     def log_message(self, *args):
         pass
@@ -1626,6 +1752,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def route_status(self, query):
         self.reply(200, system_status())
+
+    # ---- Roblox sounds ----
+
+    def route_roblox_sound(self, query):
+        """The Roblox app's copy of a sound that's ?seconds= long (once the game has loaded it)."""
+        try:
+            seconds = float(query.get("seconds", ""))
+        except ValueError:
+            return self.reply(400, {"error": "say how many seconds long the sound is"})
+        if not 0.5 <= seconds <= 3600:
+            return self.reply(400, {"error": "that length doesn't look like a sound"})
+        found = roblox_sound(seconds)
+        if not found:
+            return self.reply(404, {"error": "Roblox has no copy of a sound that long on this PC"})
+        self.reply(200, found[0], found[1])
 
     # ---- Safari ----
 

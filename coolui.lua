@@ -12005,6 +12005,62 @@ local function createMacDesktop(session)
 			-- so Auto-Sync can send it to Groq like a song's file. Returns its
 			-- path, or nil and why.
 			local SOUND_CACHE = MACOS_FOLDER .. "/sound_cache"
+			-- Roblox's asset server only hands most sounds' audio to a signed-in
+			-- account (error 401), and the game can't sign in. But the game can
+			-- play the sound, and the Roblox app keeps a copy of what it plays:
+			-- load it here, then the PC helper finds that copy by its length.
+			-- Returns the audio, or nil and why.
+			local function soundFromRobloxCopy(id)
+				local ping = macHelper.json("ping")
+				if not ping then
+					return nil, "Roblox only hands this sound's audio to signed-in accounts. Run the PC helper (macos_helper.py) and macOS takes it from Roblox's own copy on your PC instead."
+				elseif (tonumber(ping.version) or 0) < 5 then
+					return nil, "Roblox only hands this sound's audio to signed-in accounts. Update the PC helper (download macos_helper.py again) and macOS takes it from Roblox's own copy on your PC instead."
+				end
+				local sound = Instance.new("Sound")
+				sound.SoundId = "rbxassetid://" .. id
+				sound.Volume = 0
+				sound.Parent = game:GetService("SoundService")
+				pcall(function()
+					game:GetService("ContentProvider"):PreloadAsync({sound})
+				end)
+				local deadline = os.clock() + 12
+				while not sound.IsLoaded and os.clock() < deadline do
+					task.wait(0.1)
+				end
+				local loaded, seconds = sound.IsLoaded, sound.TimeLength
+				sound:Destroy()
+				if not loaded or not seconds or seconds <= 0 then
+					return nil, "This game can't play that sound (it may be private to its owner), so there's no copy of it to use."
+				end
+				task.wait(0.3) -- (the Roblox app notes it in its cache just after loading)
+				local response = macHelper.request(string.format("roblox/sound?seconds=%.3f", seconds))
+				local code = response and tonumber(response.StatusCode)
+				if code ~= 200 or type(response.Body) ~= "string" or #response.Body < 1000 then
+					return nil, "Roblox only hands this sound's audio to signed-in accounts, and the PC helper couldn't find Roblox's copy of it"
+						.. (if code == 404 then "" elseif code then " (error " .. code .. ")" else "") .. "."
+				end
+				return response.Body
+			end
+			-- The Creator Store's details of a sound: {title, artist, musicGenre,
+			-- musicAlbum, ...} (no sign-in needed), or nil
+			local function storeDetails(id)
+				local response = web({Url = "https://apis.roblox.com/toolbox-service/v1/items/details?assetIds=" .. id, Method = "GET"})
+				if not response or tonumber(response.StatusCode) ~= 200 then
+					return nil
+				end
+				local ok, decoded = pcall(function()
+					return game:GetService("HttpService"):JSONDecode(response.Body)
+				end)
+				local item = ok and type(decoded) == "table" and type(decoded.data) == "table" and decoded.data[1]
+				local asset = type(item) == "table" and item.asset
+				return type(asset) == "table" and type(asset.audioDetails) == "table" and asset.audioDetails or nil
+			end
+			-- A genre as a category folder: "Hip Hop & Rap" -> "hip hop and rap"
+			local function genreCategory(genre)
+				local name = tostring(genre or ""):lower():gsub("&", " and "):gsub("[^%w%s%-]", " "):gsub("%s+", " ")
+				return name:match("^%s*(.-)%s*$")
+			end
 			local function soundAudioFile(id)
 				for _, extension in ipairs({"ogg", "mp3", "wav"}) do
 					local path = SOUND_CACHE .. "/" .. id .. "." .. extension
@@ -12016,7 +12072,16 @@ local function createMacDesktop(session)
 				local code = response and tonumber(response.StatusCode)
 				local data = response and response.Body
 				if code ~= 200 or type(data) ~= "string" or #data < 1000 then
-					return nil, "Roblox wouldn't hand over that sound's audio" .. (if code then " (error " .. code .. ")" else "") .. "."
+					-- (a sound Roblox keeps to signed-in accounts: Roblox's own copy)
+					if code == 401 or code == 403 then
+						local copy, problem = soundFromRobloxCopy(id)
+						if not copy then
+							return nil, problem
+						end
+						data = copy
+					else
+						return nil, "Roblox wouldn't hand over that sound's audio" .. (if code then " (error " .. code .. ")" else "") .. "."
+					end
 				end
 				local extension = if data:sub(1, 4) == "OggS" then "ogg"
 					elseif data:sub(1, 3) == "ID3" or data:byte(1) == 255 then "mp3"
@@ -12040,6 +12105,8 @@ local function createMacDesktop(session)
 				end
 				return path
 			end
+			-- (dev hooks: Roblox sounds, as Lyric Studio gets them)
+			macDev.lyricStudio = {soundAudio = soundAudioFile, soundDetails = storeDetails, genreCategory = genreCategory, soundCache = SOUND_CACHE}
 			-- Where each page of an Ogg Vorbis file (Roblox's own sounds) starts
 			-- and ends and when it plays, like mp3Frames; `header` is the pages
 			-- every piece needs first (the stream's setup)
@@ -14624,12 +14691,14 @@ In "notes", say in one or two short sentences what you changed.]]
 						local idBox = sheetField(panel, "Sound ID or link (like rbxassetid://1837849285)", 3)
 						local categoryBox = sheetField(panel, "Category", 4)
 						categoryBox.Text = if category ~= "" then category else "roblox"
+						-- (the sound's genre takes over the category unless it's been changed)
+						local defaultCategory = categoryBox.Text
 						local titleBox = sheetField(panel, "Title", 5)
 						local artistBox = sheetField(panel, "Artist", 6)
 						local status = sheetStatus(panel, 7)
 						local go = sheetButtons(panel, 8, "Add")
 						local looked, found = nil, nil
-						-- Its name and creator, from Roblox, fill in what's still empty
+						-- Its name, artist and genre, from Roblox, fill in what's still empty
 						local function lookUp()
 							local id = idBox.Text:match("(%d%d%d+)")
 							if not id or id == looked then
@@ -14651,14 +14720,29 @@ In "notes", say in one or two short sentences what you changed.]]
 								return
 							end
 							found = id
-							local creator = type(info.Creator) == "table" and tostring(info.Creator.Name or "") or ""
+							-- (the Creator Store knows a song's own title, artist and genre)
+							local details = storeDetails(id)
+							if not idBox.Parent or looked ~= id then
+								return
+							end
+							local function text(value)
+								return if type(value) == "string" and value:match("%S") then value:match("^%s*(.-)%s*$") else nil
+							end
+							local title = text(details and details.title) or tostring(info.Name or "")
+							local creator = text(details and details.artist) or (type(info.Creator) == "table" and tostring(info.Creator.Name or "") or "")
+							local genre = genreCategory(details and details.musicGenre)
 							if not titleBox.Text:match("%S") then
-								titleBox.Text = tostring(info.Name or "")
+								titleBox.Text = title
 							end
 							if not artistBox.Text:match("%S") and creator ~= "" then
 								artistBox.Text = creator
 							end
-							status.Text = "“" .. tostring(info.Name or id) .. "”" .. (if creator ~= "" then " by " .. creator else "") .. ". Press Add."
+							if genre ~= "" and categoryBox.Text == defaultCategory then
+								categoryBox.Text = genre
+								defaultCategory = genre
+							end
+							status.Text = "“" .. (if title ~= "" then title else id) .. "”" .. (if creator ~= "" then " by " .. creator else "")
+								.. (if genre ~= "" then " (" .. genre .. ")" else "") .. ". Press Add."
 						end
 						idBox.FocusLost:Connect(function()
 							task.spawn(lookUp)

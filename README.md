@@ -377,11 +377,15 @@ Python:
 
 - The sidebar lists every song in Music. **Open File…** brings a song in from
   your PC with Real's file picker and puts it in the category you type.
-  **Sound ID…** adds a Roblox sound instead: paste its id or link, and its name
-  and creator fill in the title and artist. It's kept as `<title>.sound` (a
+  **Sound ID…** adds a Roblox sound instead: paste its id or link, and the
+  Creator Store fills in its title and artist, and its genre as the category
+  (like `electronic`) unless you've typed one. It's kept as `<title>.sound` (a
   text file holding the id) in the category, Music plays it from Roblox, and
   Auto-Sync downloads its audio from Roblox (into `coolui_assets/sound_cache`)
-  to listen to it like any song.
+  to listen to it like any song. Roblox only hands most sounds' audio to a
+  signed-in account, which the game can't be; then macOS plays the sound in the
+  game and the PC helper takes it from the Roblox app's own copy on your PC
+  (it's saved after that, so it only has to happen once).
 - **Auto-Sync** writes and times the lyrics. Whisper can't run inside Roblox,
   so it sends the song to Groq's Whisper, which is free: make a key at
   console.groq.com and paste it in when asked. It's kept in
@@ -478,6 +482,11 @@ What it does:
   reads them in the background (G HUB every 15 seconds, Bluetooth every
   minute) only while macOS keeps asking. Devices that don't report a charge
   to Windows or G HUB can't be shown.
+- **Roblox sounds**: when Roblox won't hand a sound's audio to the game
+  (error 401: it wants a signed-in account), Auto-Sync gets it from the copy
+  the Roblox app keeps of every sound it plays (`rbx-storage` and
+  `Temp\Roblox\sounds`): macOS loads the sound, and the helper finds the copy
+  with the same length, most recently used first. Needs ffmpeg's ffprobe.
 - **Pictures**: Lyric Studio sends it pictures that are too big for Roblox to
   crop (over 1024 pixels a side), or WebPs and GIFs, to shrink into a JPEG or
   PNG.
