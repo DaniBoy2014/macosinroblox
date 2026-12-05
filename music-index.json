@@ -1,7 +1,7 @@
 {
  "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
- "version": "e520b96962bd1b755d1811792b02959a8f9fdc6c",
- "commit": "5c5a1267cd3addf57b8341c791b315b161735acf",
+ "version": "5688f3603e959154aaadf7944cb83cbc217863d6",
+ "commit": "d4f5ca9bf02016f0c03219287b5168e2fd84aff9",
  "files": [
   {
    "path": "dance/Carl Dance.lyrics.json",
@@ -30,8 +30,23 @@
   },
   {
    "path": "dance/info.json",
-   "sha": "9f08497e826ee9f2fbca094fe5aca97532cba7ac",
-   "size": 443
+   "sha": "326c442699df90ecc4fa4b9d2a1add4ee21daf97",
+   "size": 597
+  },
+  {
+   "path": "dance/Laundry Mine. cover-707482.png",
+   "sha": "c7b3504cfb08a67c84b17c05fcc2e970d04c2ec5",
+   "size": 787072
+  },
+  {
+   "path": "dance/Laundry Mine..lyrics.json",
+   "sha": "f9aea28adaf692a3eae291677d531d731be27936",
+   "size": 6596
+  },
+  {
+   "path": "dance/Laundry Mine..sound",
+   "sha": "4265513fde5f07b6b52233f66bc23dffd55c172e",
+   "size": 28
   },
   {
    "path": "dance/pull.png",
