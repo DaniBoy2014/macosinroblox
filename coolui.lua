@@ -238,14 +238,22 @@ rootPart.Anchored = true
 -- Anti-AFK: Roblox kicks after 20 minutes without input, which would end
 -- macOS for anyone who leaves it open. Whenever Roblox reports the player
 -- idle (every 2 minutes or so), a virtual right click resets the timer.
--- It's switched off again when the script ends.
-local antiAfk = player.Idled:Connect(function()
+-- It's switched off again when the script ends. That click reaches buttons
+-- like a real one, so right-click menus (the desktop's, Finder's) and
+-- Safari's page ignore a right click for a second after it (macAntiAfk).
+local macAntiAfk = {clickedAt = -math.huge}
+macAntiAfk.connection = player.Idled:Connect(function()
 	pcall(function()
 		local VirtualUser = game:GetService("VirtualUser")
 		VirtualUser:CaptureController()
+		macAntiAfk.clickedAt = os.clock()
 		VirtualUser:ClickButton2(Vector2.zero)
 	end)
 end)
+-- True just after the anti-AFK's virtual right click (it isn't the user's)
+function macAntiAfk.justClicked()
+	return os.clock() - macAntiAfk.clickedAt < 1
+end
 
 local tempfolder = Instance.new("Folder")
 tempfolder.Name = "Temp"
@@ -1676,6 +1684,100 @@ local function saveMacSettings()
 		end
 		writefile(MAC_SETTINGS_FILE, game:GetService("HttpService"):JSONEncode(macSettings))
 	end)
+end
+
+-- ---------- Groq usage (Auto-Sync) ----------
+-- Groq's free plan lets Whisper hear 2 hours of audio an hour and 8 a day,
+-- in up to 2,000 requests a day; past a limit it says no until it resets
+-- (it never bills a free key; a key on a paid plan is billed for all of it).
+-- Groq's answers only say how many requests are left today, so the audio
+-- each Auto-Sync sends is counted here, in coolui_assets/groq_usage.json:
+-- {sent = {{at, seconds}}, left, limit, checked} (the last 24 hours).
+local macGroqUsage = {file = "coolui_assets/groq_usage.json", free = {hourSeconds = 7200, daySeconds = 28800, dayRequests = 2000}}
+function macGroqUsage.load()
+	local ok, data = pcall(function()
+		return game:GetService("HttpService"):JSONDecode(readfile(macGroqUsage.file))
+	end)
+	data = if ok and type(data) == "table" then data else {}
+	data.sent = if type(data.sent) == "table" then data.sent else {}
+	return data
+end
+-- After each answer from Groq: the audio it heard (a request counts as at
+-- least 10 seconds, as Groq counts it) and what its headers say
+function macGroqUsage.note(seconds, headers)
+	local data = macGroqUsage.load()
+	local now = os.time()
+	local kept = {}
+	for _, entry in ipairs(data.sent) do
+		if type(entry) == "table" and tonumber(entry.at) and now - entry.at < 86400 then
+			table.insert(kept, entry)
+		end
+	end
+	if seconds then
+		table.insert(kept, {at = now, seconds = math.max(10, math.ceil(tonumber(seconds) or 0))})
+	end
+	data.sent = kept
+	-- (header names come in either case)
+	local lower = {}
+	for name, value in pairs(type(headers) == "table" and headers or {}) do
+		lower[tostring(name):lower()] = value
+	end
+	local left, limit = tonumber(lower["x-ratelimit-remaining-requests"]), tonumber(lower["x-ratelimit-limit-requests"])
+	if left and limit then
+		data.left, data.limit, data.checked = left, limit, now
+	end
+	pcall(function()
+		writefile(macGroqUsage.file, game:GetService("HttpService"):JSONEncode(data))
+	end)
+end
+-- {hour, day (audio seconds sent by Auto-Sync from here), left, limit,
+-- checked (when Groq last said, os.time)}
+function macGroqUsage.summary()
+	local data = macGroqUsage.load()
+	local now = os.time()
+	local hour, day = 0, 0
+	for _, entry in ipairs(data.sent) do
+		local at, seconds = tonumber(type(entry) == "table" and entry.at), tonumber(type(entry) == "table" and entry.seconds)
+		if at and seconds then
+			day += if now - at < 86400 then seconds else 0
+			hour += if now - at < 3600 then seconds else 0
+		end
+	end
+	-- (Groq's count of requests left today is only good until its day turns over)
+	local fresh = tonumber(data.checked) and now - data.checked < 86400
+	return {hour = hour, day = day, left = if fresh then tonumber(data.left) else nil, limit = if fresh then tonumber(data.limit) else nil, checked = data.checked}
+end
+-- Whether an Auto-Sync of a `songSeconds` song (heard again in parts: about
+-- a quarter more) still fits in the free limits, by what's been sent from here
+function macGroqUsage.fitsFree(songSeconds)
+	songSeconds = tonumber(songSeconds)
+	if not songSeconds or songSeconds <= 0 then
+		return false
+	end
+	local usage = macGroqUsage.summary()
+	local needs = songSeconds * 1.25 + 10
+	return usage.hour + needs <= macGroqUsage.free.hourSeconds and usage.day + needs <= macGroqUsage.free.daySeconds
+		and (usage.left == nil or usage.left >= 10)
+end
+-- What's been used, in words, for the Auto-Sync prompts
+function macGroqUsage.text(songSeconds)
+	local usage = macGroqUsage.summary()
+	local function minutes(seconds)
+		return if seconds < 60 then math.round(seconds) .. " s" else string.format("%d min", math.round(seconds / 60))
+	end
+	local parts = {}
+	if tonumber(songSeconds) and songSeconds > 0 then
+		table.insert(parts, string.format("This song is %d:%02d long.", songSeconds // 60, math.floor(songSeconds % 60)))
+	end
+	table.insert(parts, string.format("Auto-Sync from this PC used %s of the free %s in the last hour and %s of %s in the last day.",
+		minutes(usage.hour), minutes(macGroqUsage.free.hourSeconds), minutes(usage.day), minutes(macGroqUsage.free.daySeconds)))
+	if usage.left and usage.limit then
+		table.insert(parts, string.format("Groq says %d of %d requests are left today.", usage.left, usage.limit))
+	end
+	if tonumber(songSeconds) and songSeconds > 0 and not macGroqUsage.fitsFree(songSeconds) then
+		table.insert(parts, "This one may go past a free limit: on the free plan Auto-Sync would then fail until the limit resets.")
+	end
+	return table.concat(parts, " ")
 end
 
 -- ---------- Dev hooks (testing only) ----------
@@ -7255,8 +7357,12 @@ local function createMacDesktop(session)
 		end
 	end
 
-	-- A right-click menu at the pointer, with items like showMenu's
+	-- A right-click menu at the pointer, with items like showMenu's (not for
+	-- the anti-AFK's virtual right click: that comes while you're away)
 	local function showContextMenu(items)
+		if macAntiAfk.justClicked() then
+			return
+		end
 		local mouse = UserInputService:GetMouseLocation() / s
 		local anchor = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(1, 1), Position = UDim2.fromOffset(mouse.X, mouse.Y), Parent = overlay})
 		local rows, panel = openPanel(anchor, 230)
@@ -7358,6 +7464,7 @@ local function createMacDesktop(session)
 		if confirmed then
 			macFiles.deleteForGood()
 		end
+		return confirmed
 	end
 
 	-- Moves to the Trash, with a note if it can't
@@ -7419,8 +7526,9 @@ local function createMacDesktop(session)
 	-- For a permission prompt (like macOS's “"App" would like to…”):
 	-- icon = function(parent) making the icon (LayoutOrder 1) instead of the
 	-- Apple logo, cancel = "Don't Allow", code = what will run (shown in a
-	-- Terminal-style box), note = small print under it, width, and
-	-- noReturn = true so Return can't approve it by accident.
+	-- Terminal-style box), note = small print under it, width,
+	-- noReturn = true so Return can't approve it by accident, and
+	-- holdSeconds = 5 so the confirm button only works after counting down.
 	local alertOpen = false
 	local currentAlert = nil -- {title, answer(yes)} while one is up (for the dev hooks)
 	function showAlert(spec)
@@ -7534,17 +7642,33 @@ local function createMacDesktop(session)
 		alertButton(spec.cancel or "Cancel", false, 0).MouseButton1Click:Connect(function()
 			result = result or "cancel"
 		end)
-		alertButton(spec.confirm, true, 1).MouseButton1Click:Connect(function()
-			result = result or "confirm"
+		-- (holdSeconds: the confirm button only works once it's counted down)
+		local holdUntil = os.clock() + (tonumber(spec.holdSeconds) or 0)
+		local confirmButton = alertButton(spec.confirm, true, 1)
+		local confirmLabel = confirmButton:FindFirstChildOfClass("TextLabel")
+		local function paintHold()
+			local left = math.ceil(holdUntil - os.clock())
+			confirmButton.BackgroundTransparency = if left > 0 then 0.55 else 0
+			confirmLabel.Text = if left > 0 then spec.confirm .. " (" .. left .. ")" else spec.confirm
+		end
+		paintHold()
+		confirmButton.MouseButton1Click:Connect(function()
+			if os.clock() >= holdUntil then
+				result = result or "confirm"
+			end
 		end)
 		currentAlert = {title = spec.title, answer = function(yes)
+			if yes and os.clock() < holdUntil then
+				return false
+			end
 			result = result or (if yes then "confirm" else "cancel")
+			return true
 		end}
 		local keys = UserInputService.InputBegan:Connect(function(input, processed)
 			if processed then
 				return
 			end
-			if (input.KeyCode == Enum.KeyCode.Return or input.KeyCode == Enum.KeyCode.KeypadEnter) and not spec.noReturn then
+			if (input.KeyCode == Enum.KeyCode.Return or input.KeyCode == Enum.KeyCode.KeypadEnter) and not spec.noReturn and os.clock() >= holdUntil then
 				result = result or "confirm"
 			elseif input.KeyCode == Enum.KeyCode.Escape then
 				result = result or "cancel"
@@ -7555,6 +7679,9 @@ local function createMacDesktop(session)
 		local lastSecond = os.clock()
 		while result == nil and alive and root.Visible do
 			task.wait()
+			if os.clock() < holdUntil + 0.1 then
+				paintHold()
+			end
 			if secondsLeft and os.clock() - lastSecond >= 1 then
 				lastSecond += 1
 				secondsLeft -= 1
@@ -11486,6 +11613,16 @@ local function createMacDesktop(session)
 							step(1)
 						elseif command == "previous" then
 							step(-1)
+						elseif command == "style" then
+							-- (macos, masters or masters_lyrics: the style switch's own path)
+							local known = false
+							for _, style in ipairs(STYLES) do
+								known = known or style.key == wanted
+							end
+							if not known or not applyStyle then
+								return nil, "There's no Music style called \"" .. tostring(wanted) .. "\" (macos, masters or masters_lyrics)"
+							end
+							applyStyle(wanted)
 						end
 						local names, categories = {}, {}
 						for i, song in ipairs(everything) do
@@ -11501,7 +11638,7 @@ local function createMacDesktop(session)
 						end)
 						return {
 							playing = sound.IsPlaying, track = if current then current.title else nil,
-							songs = names, categories = categories,
+							songs = names, categories = categories, style = macSettings.musicMode or "macos",
 						}
 					end
 
@@ -11795,6 +11932,9 @@ local function createMacDesktop(session)
 				end
 				local status = tonumber(response.StatusCode) or 0
 				local result = decode(response.Body)
+				-- (counted against the free limits: the audio it heard, and what
+				-- Groq says is left)
+				pcall(macGroqUsage.note, if status == 200 and type(result) == "table" then tonumber(result.duration) or 0 else nil, response.Headers)
 				if status ~= 200 or type(result) ~= "table" then
 					local detail = if type(result) == "table" and type(result.error) == "table" then tostring(result.error.message or "") else ""
 					if status == 401 then
@@ -12862,10 +13002,54 @@ In "notes", say in one or two short sentences what you changed.]]
 				end
 				return found
 			end
+			-- A YouTube video's id, from a link
+			local function youtubeId(text)
+				text = tostring(text or "")
+				local id = text:match("youtu%.be/([%w_%-]+)") or text:match("[?&]v=([%w_%-]+)") or text:match("/shorts/([%w_%-]+)")
+					or text:match("/live/([%w_%-]+)") or text:match("/embed/([%w_%-]+)")
+				return if id and #id >= 11 then id:sub(1, 11) else nil
+			end
+			-- YouTube videos' thumbnails, as covers to pick: {title, artist (the
+			-- channel), small, urls (the biggest first), web, youtube (its id)}.
+			-- `query` is a YouTube link (no helper needed), or words to search for
+			-- with the PC helper. Returns up to 12, or nil and why.
+			local function findYouTubeThumbnails(query)
+				local function thumbnail(id, title, channel)
+					local base = "https://i.ytimg.com/vi/" .. id .. "/"
+					return {
+						title = if title ~= "" then title else "YouTube video", artist = if channel ~= "" then channel else "YouTube",
+						small = base .. "mqdefault.jpg", urls = {base .. "maxresdefault.jpg", base .. "hq720.jpg", base .. "mqdefault.jpg"},
+						web = true, youtube = id,
+					}
+				end
+				local id = youtubeId(query)
+				if id then
+					-- (its title and channel, from YouTube's oEmbed: no key needed)
+					local response = web({Url = "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D" .. id, Method = "GET"})
+					local info = response and tonumber(response.StatusCode) == 200 and decode(response.Body) or {}
+					return {thumbnail(id, tostring(type(info) == "table" and info.title or ""), tostring(type(info) == "table" and info.author_name or ""))}
+				end
+				local found = macHelper.json("search?type=video&limit=12&q=" .. HttpService:UrlEncode(query))
+				if not found then
+					return nil, "Paste a YouTube link here, or start the PC helper to search YouTube."
+				end
+				local out = {}
+				for _, item in ipairs(type(found.results) == "table" and found.results or {}) do
+					if type(item) == "table" and type(item.id) == "string" and #item.id == 11 then
+						table.insert(out, thumbnail(item.id, tostring(item.title or ""), tostring(item.channel or "")))
+					end
+				end
+				return out
+			end
 			-- A picture from the web saved as `path` (without its extension);
-			-- returns the file's path, or nil
+			-- returns the file's path, or nil. (A page that isn't there doesn't
+			-- count, even with a picture in it: YouTube's grey "no thumbnail".)
 			local function downloadPicture(url, path)
-				local ok, data = pcall(game.HttpGet, game, url)
+				local response = web({Url = url, Method = "GET"})
+				local ok, data = response ~= nil and tonumber(response.StatusCode) == 200, response and response.Body
+				if not response then
+					ok, data = pcall(game.HttpGet, game, url)
+				end
 				if not ok or type(data) ~= "string" then
 					return nil
 				end
@@ -13648,15 +13832,19 @@ In "notes", say in one or two short sentences what you changed.]]
 							setStart(state.selected, sound.TimePosition)
 						end
 					end)
-					undoButton.MouseButton1Click:Connect(function()
-						if state.before then
-							state.doc, state.before, state.cleaned = state.before, nil, false
-							undoButton.Visible = false
-							markDirty()
-							rebuildRows()
-							setStatus("Back to the lyrics from before Clean Up.")
+					-- Undo Clean Up: the lines from before it; false if there's nothing to undo
+					local function undoCleanUp()
+						if not state.before then
+							return false
 						end
-					end)
+						state.doc, state.before, state.cleaned = state.before, nil, false
+						undoButton.Visible = false
+						markDirty()
+						rebuildRows()
+						setStatus("Back to the lyrics from before Clean Up.")
+						return true
+					end
+					undoButton.MouseButton1Click:Connect(undoCleanUp)
 
 					-- ---- Save ----
 					-- The lyrics file as it was before this opening first wrote over it
@@ -13728,15 +13916,29 @@ In "notes", say in one or two short sentences what you changed.]]
 							save(true)
 						end
 					end)
-					-- Revert: the lyrics as they were when the song was opened
-					revertButton.MouseButton1Click:Connect(function()
+					-- Revert: the lyrics as they were when the song was opened, after the
+					-- user confirms. done(text), if given, hears what happened.
+					local function openRevert(done)
 						local song = state.song
 						if not song or not state.opened then
+							if done then
+								task.spawn(done, "There's nothing to revert: the lyrics are as they were when the song was opened.")
+							end
 							return
 						end
+						local outcome = nil
 						local panel = openSheet("Revert to Opened", "Put back the lyrics of “" .. song.title .. "” as they were when you opened it? Everything changed since then is dropped.")
+						sheet.Destroying:Connect(function()
+							if done then
+								local tell = done
+								done = nil
+								task.spawn(tell, outcome or "The user kept the lyrics (they didn't revert).")
+							end
+						end)
 						local go = sheetButtons(panel, 3, "Revert")
 						go.MouseButton1Click:Connect(function()
+							outcome = if state.song == song then "The user reverted “" .. song.title .. "” to the lyrics from when it was opened."
+								else "Another song was opened meanwhile, so nothing was reverted."
 							closeSheet()
 							if state.song ~= song then
 								return
@@ -13760,9 +13962,59 @@ In "notes", say in one or two short sentences what you changed.]]
 							rebuildRows()
 							setStatus("Back to the lyrics from when you opened this song.")
 						end)
+					end
+					revertButton.MouseButton1Click:Connect(function()
+						openRevert()
 					end)
 
 					-- ---- Auto-Sync ----
+					-- The open song's audio goes to Groq's Whisper, and its words become
+					-- the lines. report(text) says how it's going. Returns a summary, or
+					-- nil and why.
+					local syncing = false
+					local function runAutoSync(report)
+						local song = state.song
+						local key = groqKey.read()
+						if not song then
+							return nil, "No song is open."
+						elseif not key then
+							return nil, "There's no Groq key yet: paste one in Auto-Sync (it's free at console.groq.com)."
+						elseif syncing then
+							return nil, "Auto-Sync is already running."
+						end
+						syncing = true
+						-- (a Roblox sound is downloaded from Roblox first)
+						local audio, problem = song.path, nil
+						if song.soundId then
+							report("Getting the sound from Roblox…")
+							audio, problem = soundAudioFile(song.soundId)
+						end
+						local words, second = nil, problem
+						if audio then
+							words, second = listenToSong(key, audio, report)
+						end
+						syncing = false
+						if state.song ~= song then
+							return nil, "Another song was opened meanwhile, so nothing was changed."
+						elseif not words then
+							return nil, second
+						end
+						state.before = nil
+						undoButton.Visible = false
+						state.heard = words
+						state.doc = buildDocument(groupWords(words), state.doc)
+						markDirty()
+						rebuildRows()
+						local count = 0
+						for _, entry in ipairs(state.doc.Lyrics) do
+							if isLyric(entry) then
+								count += 1
+							end
+						end
+						return string.format("Synced %d lines from %d words%s. ✨ Clean Up can fix the line breaks.", count, #words,
+							(if second.again > 0 then string.format(" (%d heard on a second listen)", second.again) else "")
+							.. (if second.left > 0 then string.format(", %d quiet part%s not checked again", second.left, if second.left == 1 then "" else "s") else ""))
+					end
 					syncButton.MouseButton1Click:Connect(function()
 						local song = state.song
 						if not song then
@@ -13774,7 +14026,7 @@ In "notes", say in one or two short sentences what you changed.]]
 							has = has or isLyric(entry)
 						end
 						local panel = openSheet("Auto-Sync", "Whisper can't run inside Roblox, so this sends the song to Groq's Whisper, which writes and times the lyrics. Any part where it hears nothing for 6 s or more is sent again on its own, which catches singing it skipped. It's free: make a key at console.groq.com (API Keys) and paste it here."
-							.. (if has then " The lines below get replaced." else ""))
+							.. (if has then " The lines below get replaced." else "") .. "\n\n" .. macGroqUsage.text(sound.TimeLength))
 						keyRow(panel, groqKey, 3, "Paste your Groq key (gsk_…)")
 						local status = sheetStatus(panel, 4)
 						local go = sheetButtons(panel, 5, "Sync")
@@ -13796,44 +14048,17 @@ In "notes", say in one or two short sentences what you changed.]]
 										setStatus(text)
 									end
 								end
-								-- (a Roblox sound is downloaded from Roblox first)
-								local audio, problem = song.path, nil
-								if song.soundId then
-									report("Getting the sound from Roblox…")
-									audio, problem = soundAudioFile(song.soundId)
-								end
-								local words, second = nil, problem
-								if audio then
-									words, second = listenToSong(key, audio, report)
-								end
+								local summary, problem = runAutoSync(report)
 								busy = false
 								if state.song ~= song then
 									return
 								end
-								if not words then
-									if status.Parent then
-										status.Text = second
-									else
-										setStatus(second)
-									end
+								if not summary then
+									report(problem)
 									return
 								end
-								state.before = nil
-								undoButton.Visible = false
-								state.heard = words
-								state.doc = buildDocument(groupWords(words), state.doc)
-								markDirty()
-								rebuildRows()
 								closeSheet()
-								local count = 0
-								for _, entry in ipairs(state.doc.Lyrics) do
-									if isLyric(entry) then
-										count += 1
-									end
-								end
-								setStatus(string.format("Synced %d lines from %d words%s. ✨ Clean Up can fix the line breaks.", count, #words,
-									(if second.again > 0 then string.format(" (%d heard on a second listen)", second.again) else "")
-									.. (if second.left > 0 then string.format(", %d quiet part%s not checked again", second.left, if second.left == 1 then "" else "s") else "")))
+								setStatus(summary)
 							end)
 						end)
 					end)
@@ -14022,16 +14247,21 @@ In "notes", say in one or two short sentences what you changed.]]
 						})
 						local chooseButton = chip(row, "Choose Picture…", {LayoutOrder = 1, ZIndex = 22})
 						local findButton = chip(row, if listening then "Find Pictures…" else "Find Covers…", {LayoutOrder = 2, ZIndex = 22})
-						local centerButton = chip(row, "Center", {LayoutOrder = 3, ZIndex = 22, Visible = not listening})
+						local youtubeButton = chip(row, "YouTube…", {LayoutOrder = 3, ZIndex = 22})
+						local centerButton = chip(row, "Center", {LayoutOrder = 4, ZIndex = 22, Visible = not listening})
 						local searchRow = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 34), LayoutOrder = 5, Visible = false, ZIndex = 22, Parent = panel})
 						local searchBox = sheetField(searchRow, "An album, a song or an artist", 1)
 						searchBox.Size = UDim2.new(1, -262, 1, 0)
-						-- Albums (iTunes and Deezer) or Web (any picture, for songs with no album)
-						local source = if options.source == "web" or (listening and options.source ~= "albums") then "web" else "albums"
+						-- Albums (iTunes and Deezer), Web (any picture, for songs with no
+						-- album) or YouTube (a video's thumbnail: a link, or a search)
+						local source = if options.source == "web" or options.source == "youtube" then options.source
+							elseif listening and options.source ~= "albums" then "web" else "albums"
 						local sourceButton, sourceLabel = chip(searchRow, "", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -176, 0, 2), Size = UDim2.fromOffset(80, 30), ZIndex = 22})
 						local function paintSource()
-							sourceLabel.Text = if source == "web" then "Web" else "Albums"
-							searchBox.PlaceholderText = if source == "web" then "Anything: a song, a video, a picture" else "An album, a song or an artist"
+							sourceLabel.Text = if source == "web" then "Web" elseif source == "youtube" then "YouTube" else "Albums"
+							searchBox.PlaceholderText = if source == "web" then "Anything: a song, a video, a picture"
+								elseif source == "youtube" then "A YouTube link, or a video to search for"
+								else "An album, a song or an artist"
 						end
 						paintSource()
 						local searchButton = chip(searchRow, "Search", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -88, 0, 2), Size = UDim2.fromOffset(80, 30), ZIndex = 22}, true)
@@ -14165,7 +14395,7 @@ In "notes", say in one or two short sentences what you changed.]]
 							-- by the PC helper if it's running); failing that, the first that
 							-- opens at all is used as it is.
 							local chosen, spares = nil, {}
-							for _, url in ipairs({cover.large, cover.small}) do
+							for _, url in ipairs(cover.urls or {cover.large, cover.small}) do
 								local file = downloadPicture(url, MACOS_FOLDER .. "/cover_pick_" .. freshId(8))
 								if not open then
 									if file then
@@ -14231,17 +14461,28 @@ In "notes", say in one or two short sentences what you changed.]]
 									child:Destroy()
 								end
 							end
-							resultsHint.Text = if source == "web" then "Looking on the web…" else "Looking for covers…"
+							resultsHint.Text = if source == "web" then "Looking on the web…" elseif source == "youtube" then "Looking on YouTube…" else "Looking for covers…"
 							resultsHint.Visible = finding
-							local found = if source == "web" then findWebPictures(query) else findCovers(query)
+							local found, problem = nil, nil
+							if source == "web" then
+								found = findWebPictures(query)
+							elseif source == "youtube" then
+								found, problem = findYouTubeThumbnails(query)
+							else
+								found = findCovers(query)
+							end
+							found = found or {}
 							if id ~= searchId or not open then
 								return 0
 							end
 							resultsHint.Text = if #found > 0 then ""
+								elseif problem then problem
 								elseif source == "web" then "Nothing found on the web for “" .. query .. "”."
+								elseif source == "youtube" then "Nothing found on YouTube for “" .. query .. "”."
 								else "No album covers for “" .. query .. "”. Try the album's name, or Web for any picture."
 							resultsHint.Visible = finding and #found == 0
 							status.Text = if #found == 0 then ""
+								elseif source == "youtube" then "Pick a video's thumbnail (point at one to see which video)."
 								elseif source == "web" then "Pick a picture (point at one to see where it's from)."
 								else "Pick a cover (point at one to see its album)."
 							for index, cover in ipairs(found) do
@@ -14279,11 +14520,21 @@ In "notes", say in one or two short sentences what you changed.]]
 								task.spawn(search, searchBox.Text)
 							end
 						end)
+						youtubeButton.MouseButton1Click:Connect(function()
+							if searchBox.Text == "" then
+								searchBox.Text = defaultQuery
+							end
+							source = "youtube"
+							paintSource()
+							setFinding(true)
+							task.spawn(search, searchBox.Text)
+						end)
 						searchButton.MouseButton1Click:Connect(function()
 							task.spawn(search, searchBox.Text)
 						end)
 						sourceButton.MouseButton1Click:Connect(function()
-							source = if source == "web" then "albums" else "web"
+							-- (Albums, then Web, then YouTube)
+							source = if source == "albums" then "web" elseif source == "web" then "youtube" else "albums"
 							paintSource()
 							task.spawn(search, searchBox.Text)
 						end)
@@ -14355,7 +14606,7 @@ In "notes", say in one or two short sentences what you changed.]]
 							switchMode("listening")
 						end)
 						local saving = false
-						saveCover.MouseButton1Click:Connect(function()
+						local function saveNow()
 							if saving then
 								return
 							elseif not current.picture then
@@ -14409,15 +14660,16 @@ In "notes", say in one or two short sentences what you changed.]]
 								end
 								local from = if current.from then " (“" .. current.from.title .. "”" .. (if current.from.artist ~= "" then " by " .. current.from.artist else "") .. ")" else ""
 								local what = if listening then "listening image" else "cover"
+								local who = if options.choose then "Ask saved a " else "The user saved a "
 								if song then
 									song[field] = name
-									outcome = "The user saved a " .. what .. " for “" .. song.title .. "”" .. from .. "."
+									outcome = who .. what .. " for “" .. song.title .. "”" .. from .. "."
 								else
 									category[field] = name
 									if state.song and state.song.category.path == category.path then
 										state.song.category[field] = name
 									end
-									outcome = "The user saved a " .. what .. " for the category " .. category.title .. from .. "."
+									outcome = who .. what .. " for the category " .. category.title .. from .. "."
 								end
 								closeSheet()
 								paintCover()
@@ -14427,8 +14679,21 @@ In "notes", say in one or two short sentences what you changed.]]
 								setStatus((if forCategory then category.title .. "'s " .. what else (what:gsub("^%l", string.upper))) .. " saved. Music shows it now"
 									.. (if isOwner then ", and Upload puts it on GitHub." else "."))
 							end)
-						end)
-						if options.find then
+						end
+						saveCover.MouseButton1Click:Connect(saveNow)
+						if options.choose then
+							-- (Ask chose the picture: it goes in as if it had been clicked,
+							-- centered, then saved the way Save does)
+							task.spawn(function()
+								pick(options.choose)
+								if open and current.picture and current.from == options.choose then
+									saveNow()
+								elseif open then
+									outcome = "That picture couldn't be downloaded or opened, so nothing was saved."
+									closeSheet()
+								end
+							end)
+						elseif options.find then
 							searchBox.Text = if tostring(options.find):match("%S") then tostring(options.find) else defaultQuery
 							setFinding(true)
 							task.spawn(search, searchBox.Text)
@@ -14684,7 +14949,75 @@ In "notes", say in one or two short sentences what you changed.]]
 
 					-- ---- Sound ID…: a Roblox sound as a song ----
 					-- Saved as "<title>.sound" (holding rbxassetid://<id>) in the category,
-					-- so Music plays it and Lyric Studio syncs it like any song
+					-- so Music plays it and Lyric Studio syncs it like any song.
+					-- A sound's name, artist and genre (Roblox's, then the Creator Store's
+					-- own details): {title, artist, genre}, or nil and why
+					local function soundInfo(id)
+						local ok, info = pcall(function()
+							return game:GetService("MarketplaceService"):GetProductInfo(tonumber(id), Enum.InfoType.Asset)
+						end)
+						if not ok or type(info) ~= "table" then
+							return nil, "Roblox doesn't know an asset " .. id .. "."
+						elseif info.AssetTypeId ~= 3 then
+							return nil, "Asset " .. id .. " isn't a sound."
+						end
+						local details = storeDetails(id)
+						local function text(value)
+							return if type(value) == "string" and value:match("%S") then value:match("^%s*(.-)%s*$") else nil
+						end
+						return {
+							title = text(details and details.title) or tostring(info.Name or ""),
+							artist = text(details and details.artist) or (type(info.Creator) == "table" and tostring(info.Creator.Name or "") or ""),
+							genre = genreCategory(details and details.musicGenre),
+						}
+					end
+					-- Adds the sound to Music in the category (lofi, or lofi/chill) and
+					-- opens it. Returns the song, or nil and why.
+					local function addSoundSong(id, categoryText, title, artist)
+						local parts = {}
+						for part in tostring(categoryText or ""):gsub("\\", "/"):gmatch("[^/]+") do
+							table.insert(parts, safeName(part):lower())
+						end
+						if #parts == 0 then
+							return nil, "Type a category."
+						end
+						title = tostring(title or ""):match("^%s*(.-)%s*$")
+						title = if title ~= "" then title else "Sound " .. id
+						artist = tostring(artist or ""):match("^%s*(.-)%s*$")
+						local folder = MUSIC_FOLDER
+						local file = safeName(title) .. ".sound"
+						local ok, problem = pcall(function()
+							if not isfolder(folder) then
+								makefolder(folder)
+							end
+							for _, part in ipairs(parts) do
+								folder ..= "/" .. part
+								if not isfolder(folder) then
+									makefolder(folder)
+								end
+							end
+							if fileExists(folder .. "/" .. file) then
+								error("there's already a song called “" .. title .. "” there", 0)
+							end
+							writefile(folder .. "/" .. file, "rbxassetid://" .. id .. "\n")
+							local infoPath = folder .. "/info.json"
+							local infoText = if fileExists(infoPath) then readfile(infoPath)
+								else '{\n  "title": ' .. quoted((parts[#parts]:gsub("^%l", string.upper))) .. ',\n  "description": "",\n  "songs": {}\n}\n'
+							local merged = withSong(infoText, file, title, artist)
+							if merged then
+								writefile(infoPath, merged)
+							end
+						end)
+						if not ok then
+							return nil, "Couldn't add it: " .. tostring(problem)
+						end
+						local song = fillSongs(folder .. "/" .. file)
+						if song then
+							openSong(song)
+						end
+						setStatus("Added to Music. Press Auto-Sync to make its lyrics.")
+						return song or {title = title, path = folder .. "/" .. file}
+					end
 					soundButton.MouseButton1Click:Connect(function()
 						local category = if state.song then state.song.category.path:sub(#MUSIC_FOLDER + 2) else ""
 						local panel = openSheet("Add a Roblox Sound", "A sound from Roblox plays as a song in Music: paste its id or its link. It's kept as a small .sound file in the category you type (lofi, or lofi/chill for one inside it), and Auto-Sync listens to it like any song.")
@@ -14706,31 +15039,17 @@ In "notes", say in one or two short sentences what you changed.]]
 							end
 							looked, found = id, nil
 							status.Text = "Looking it up…"
-							local ok, info = pcall(function()
-								return game:GetService("MarketplaceService"):GetProductInfo(tonumber(id), Enum.InfoType.Asset)
-							end)
+							-- (the Creator Store knows a song's own title, artist and genre)
+							local info, problem = soundInfo(id)
 							if not idBox.Parent or looked ~= id then
 								return
 							end
-							if not ok or type(info) ~= "table" then
-								status.Text = "Roblox doesn't know an asset " .. id .. "."
-								return
-							elseif info.AssetTypeId ~= 3 then
-								status.Text = "Asset " .. id .. " isn't a sound."
+							if not info then
+								status.Text = problem
 								return
 							end
 							found = id
-							-- (the Creator Store knows a song's own title, artist and genre)
-							local details = storeDetails(id)
-							if not idBox.Parent or looked ~= id then
-								return
-							end
-							local function text(value)
-								return if type(value) == "string" and value:match("%S") then value:match("^%s*(.-)%s*$") else nil
-							end
-							local title = text(details and details.title) or tostring(info.Name or "")
-							local creator = text(details and details.artist) or (type(info.Creator) == "table" and tostring(info.Creator.Name or "") or "")
-							local genre = genreCategory(details and details.musicGenre)
+							local title, creator, genre = info.title, info.artist, info.genre
 							if not titleBox.Text:match("%S") then
 								titleBox.Text = title
 							end
@@ -14759,51 +15078,12 @@ In "notes", say in one or two short sentences what you changed.]]
 									return
 								end
 							end
-							local parts = {}
-							for part in categoryBox.Text:gsub("\\", "/"):gmatch("[^/]+") do
-								table.insert(parts, safeName(part):lower())
-							end
-							if #parts == 0 then
-								status.Text = "Type a category."
-								return
-							end
-							local title = titleBox.Text:match("^%s*(.-)%s*$")
-							title = if title ~= "" then title else "Sound " .. id
-							local artist = artistBox.Text:match("^%s*(.-)%s*$")
-							local folder = MUSIC_FOLDER
-							local file = safeName(title) .. ".sound"
-							local ok, problem = pcall(function()
-								if not isfolder(folder) then
-									makefolder(folder)
-								end
-								for _, part in ipairs(parts) do
-									folder ..= "/" .. part
-									if not isfolder(folder) then
-										makefolder(folder)
-									end
-								end
-								if fileExists(folder .. "/" .. file) then
-									error("there's already a song called “" .. title .. "” there", 0)
-								end
-								writefile(folder .. "/" .. file, "rbxassetid://" .. id .. "\n")
-								local infoPath = folder .. "/info.json"
-								local infoText = if fileExists(infoPath) then readfile(infoPath)
-									else '{\n  "title": ' .. quoted((parts[#parts]:gsub("^%l", string.upper))) .. ',\n  "description": "",\n  "songs": {}\n}\n'
-								local merged = withSong(infoText, file, title, artist)
-								if merged then
-									writefile(infoPath, merged)
-								end
-							end)
-							if not ok then
-								status.Text = "Couldn't add it: " .. tostring(problem)
+							local song, problem = addSoundSong(id, categoryBox.Text, titleBox.Text, artistBox.Text)
+							if not song then
+								status.Text = problem
 								return
 							end
 							closeSheet()
-							local song = fillSongs(folder .. "/" .. file)
-							if song then
-								openSong(song)
-							end
-							setStatus("Added to Music. Press Auto-Sync to make its lyrics.")
 						end)
 						idBox:CaptureFocus()
 					end)
@@ -14929,7 +15209,8 @@ In "notes", say in one or two short sentences what you changed.]]
 						return nil, statusLabel.Text
 					end
 					-- Shows the covers found online in Cover; done(text) once it closes
-					function studio.findCovers(query, forCategory, categoryName, done, source, mode)
+					-- What a cover is for: the open song, its category, or a category by name
+					local function coverTarget(forCategory, categoryName)
 						local target = nil
 						if categoryName and tostring(categoryName):match("%S") then
 							local wanted = tostring(categoryName):lower():match("^%s*(.-)%s*$")
@@ -14952,8 +15233,71 @@ In "notes", say in one or two short sentences what you changed.]]
 						else
 							return nil, "No song is open."
 						end
+						return target
+					end
+					-- Saves a picture Ask chose as the cover or listening image, the way
+					-- picking one and pressing Save does (a cover centered): spec.url (a
+					-- picture's address) or spec.youtube (a video's link, or words to find
+					-- one: its thumbnail). done(text) hears what happened.
+					function studio.setCover(spec, done)
+						local target, problem = coverTarget(spec.forCategory, spec.category)
+						if not target then
+							return nil, problem
+						end
+						local cover = nil
+						if spec.youtube and tostring(spec.youtube):match("%S") then
+							local found, why = findYouTubeThumbnails(tostring(spec.youtube))
+							cover = found and found[1]
+							if not cover then
+								return nil, why or ("Nothing found on YouTube for “" .. tostring(spec.youtube) .. "”.")
+							end
+						else
+							local url = tostring(spec.url or ""):match("^%s*(.-)%s*$")
+							if not url:match("^https?://") then
+								return nil, "Give a picture's web address (https://…), or a YouTube video."
+							end
+							cover = {title = tostring(spec.title or "a picture from the web"), artist = url:match("^https?://([^/]+)") or "", urls = {url}, web = true}
+						end
+						openCover(target, {choose = cover, done = done, mode = spec.mode, note = "Ask is saving this picture."})
+						return cover
+					end
+					function studio.autoSync(report)
+						return runAutoSync(report or function() end)
+					end
+					function studio.songTitle()
+						return state.song and state.song.title
+					end
+					-- The open song's length in seconds (0 until it's loaded)
+					function studio.songLength()
+						return if state.song then sound.TimeLength else 0
+					end
+					function studio.hasGroqKey()
+						return groqKey.read() ~= nil
+					end
+					function studio.addSound(id, categoryText, title, artist)
+						id = tostring(id or ""):match("(%d%d%d+)")
+						if not id then
+							return nil, "Give the sound's id or link."
+						end
+						local info, problem = soundInfo(id)
+						if not info then
+							return nil, problem
+						end
+						local category = if categoryText and tostring(categoryText):match("%S") then categoryText elseif info.genre ~= "" then info.genre else "roblox"
+						return addSoundSong(id, category, if title and tostring(title):match("%S") then title else info.title,
+							if artist and tostring(artist):match("%S") then artist else info.artist)
+					end
+					studio.undoCleanUp = undoCleanUp
+					studio.openRevert = openRevert
+					function studio.findCovers(query, forCategory, categoryName, done, source, mode)
+						local target, problem = coverTarget(forCategory, categoryName)
+						if not target then
+							return nil, problem
+						end
 						openCover(target, {find = query or "", source = source, done = done, mode = mode,
-							note = if source == "web" then "Ask looked on the web: pick a picture and press Save, or close this." else "Ask found these covers: pick one and press Save, or close this."})
+							note = if source == "web" then "Ask looked on the web: pick a picture and press Save, or close this."
+								elseif source == "youtube" then "Ask looked on YouTube: pick a video's thumbnail and press Save, or close this."
+								else "Ask found these covers: pick one and press Save, or close this."})
 						return true
 					end
 					-- Shows Upload; it only uploads if the user presses Upload
@@ -16733,7 +17077,9 @@ In "notes", say in one or two short sentences what you changed.]]
 					press("left", 1)
 				end)
 				screen.MouseButton2Down:Connect(function()
-					press("right", 2)
+					if not macAntiAfk.justClicked() then
+						press("right", 2)
+					end
 				end)
 				local function release(input)
 					if not pressed then
@@ -19804,18 +20150,24 @@ In "notes", say in one or two short sentences what you changed.]]
 						say("Removed. Ask is off until you add a key.")
 					end)
 
-					local switches = group(pane, 126, 2)
-					for i, spec in ipairs({{"Let Claude use this Mac", "askTools"}, {"Let Claude search the web", "askWeb"}}) do
+					-- (the third is off unless switched on: Ask asks before every
+					-- Auto-Sync until then)
+					local switches = group(pane, 126, 3)
+					for i, spec in ipairs({
+						{"Let Claude use this Mac", "askTools", true}, {"Let Claude search the web", "askWeb", true},
+						{"Auto-Sync without asking when it's free", "autoSyncSkipFree", false},
+					}) do
 						macLabel(switches[i], spec[1], 14, Enum.FontWeight.Regular, C.ink, {Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -80, 1, 0)})
-						local toggle = macToggle(switches[i], macSettings[spec[2]] ~= false, function(on)
+						local value = if spec[3] then macSettings[spec[2]] ~= false else macSettings[spec[2]] == true
+						local toggle = macToggle(switches[i], value, function(on)
 							macSettings[spec[2]] = on
 							saveMacSettings()
 						end)
 						toggle.button.AnchorPoint = Vector2.new(1, 0.5)
 						toggle.button.Position = UDim2.new(1, -14, 0.5, 0)
 					end
-					macLabel(pane, "Ask (in Spotlight) sends what you type to Claude Opus 5.5 with your own API key, so it's billed to your Anthropic account (web searches cost about a cent each). Claude can open apps, arrange windows, read and write files in the workspace, play music and change settings; Sleep, Restart and Shut Down still ask you first. The key is saved as plain text in your executor's workspace (coolui_assets/claude_api_key.txt) and is only ever sent to api.anthropic.com. Get one at console.anthropic.com.", 13, Enum.FontWeight.Regular, C.inkSoft, {
-						Position = UDim2.fromOffset(20, 216), Size = UDim2.new(1, -40, 0, 120), TextWrapped = true,
+					macLabel(pane, "Ask (in Spotlight) sends what you type to Claude Opus 5.5 with your own API key, so it's billed to your Anthropic account (web searches cost about a cent each). Claude can open apps, arrange windows, read and write files in the workspace, play music and change settings; Sleep, Restart and Shut Down still ask you first. The key is saved as plain text in your executor's workspace (coolui_assets/claude_api_key.txt) and is only ever sent to api.anthropic.com. Get one at console.anthropic.com.\n\nAuto-Sync without asking: when Ask Auto-Syncs a song that fits in Groq's free limits (2 hours of audio an hour, 8 a day, going by what Auto-Sync has sent from this PC), it goes ahead without its prompt, so you don't see the limits first. Leave it off if your Groq key is on a paid plan: Groq bills every Auto-Sync there.", 13, Enum.FontWeight.Regular, C.inkSoft, {
+						Position = UDim2.fromOffset(20, 261), Size = UDim2.new(1, -40, 0, 190), TextWrapped = true,
 						TextYAlignment = Enum.TextYAlignment.Top,
 					})
 				end
@@ -21407,7 +21759,10 @@ In "notes", say in one or two short sentences what you changed.]]
 {"name":"write_file","description":"Writes a text file in the workspace, making it (and its folders) if needed. overwrite replaces what's in the file, so only overwrite an existing file when the user asked for that; append adds to the end.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"string","enum":["overwrite","append"]}},"required":["path","content","mode"]}},
 {"name":"open_file","description":"Opens a file or folder in the app that shows it: text in Notes, images in Preview, audio in Music, folders in Finder.","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
 {"name":"music","description":"Controls the Music app, opening it if needed: play (a song or a whole category whose name contains song, or carry on), pause, next, previous, or status. Returns what's playing, the categories and every song.","input_schema":{"type":"object","properties":{"command":{"type":"string","enum":["play","pause","next","previous","status"]},"song":{"type":"string","description":"For play: part of a song's name, or a category's (like lofi) to play all of it."}},"required":["command"]}},
-{"name":"change_setting","description":"Changes a setting. appearance: light or dark. background: wallpaper (the Tahoe wallpaper) or scene (the live 3D game world behind the desktop). wifi: on or off (off shows Ethernet). startup_screen: on or off (the Apple logo screen when macOS loads). hide_roblox_buttons: on hides Roblox's own menu, chat and voice buttons in the top-left corner while macOS is up (Esc still opens Roblox's menu), off brings them back. listening_images: on or off (the pictures behind the lyrics in Music and Masters). youtube_quality: auto, 576, 432, 360 or 270 (the YouTube app's picture size, from the next video).","input_schema":{"type":"object","properties":{"setting":{"type":"string","enum":["appearance","background","wifi","startup_screen","hide_roblox_buttons","listening_images","youtube_quality"]},"value":{"type":"string","enum":["light","dark","wallpaper","scene","on","off","auto","576","432","360","270"]}},"required":["setting","value"]}},
+{"name":"change_setting","description":"Changes a setting. appearance: light or dark. background: wallpaper (the Tahoe wallpaper) or scene (the live 3D game world behind the desktop). wifi: on or off (off shows Ethernet). startup_screen: on or off (the Apple logo screen when macOS loads). hide_roblox_buttons: on hides Roblox's own menu, chat and voice buttons in the top-left corner while macOS is up (Esc still opens Roblox's menu), off brings them back. listening_images: on or off (the pictures behind the lyrics in Music and Masters). youtube_quality: auto, 576, 432, 360 or 270 (the YouTube app's picture size, from the next video). music_style: macos (the Music app), masters (the Masters player in the Music window) or masters_lyrics (Music with Masters' lyrics view). free_auto_sync_prompt: on (the default: you ask the user before every Auto-Sync) or off (Auto-Syncs within Groq's free limits go ahead without asking; the user confirms turning it off in a prompt with a 5-second wait). Switch it back on whenever the user wants; only turn it off when they ask.","input_schema":{"type":"object","properties":{"setting":{"type":"string","enum":["appearance","background","wifi","startup_screen","hide_roblox_buttons","listening_images","youtube_quality","music_style","free_auto_sync_prompt"]},"value":{"type":"string","enum":["light","dark","wallpaper","scene","on","off","auto","576","432","360","270","macos","masters","masters_lyrics"]}},"required":["setting","value"]}},
+{"name":"widgets","description":"The desktop's widgets: list them, add one (kind clock or batteries, size small or medium; it goes in the first free spot), remove one (index from list), or edit (opens the Edit Widgets gallery for the user).","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove","edit"]},"kind":{"type":"string","enum":["clock","batteries"]},"size":{"type":"string","enum":["small","medium"]},"index":{"type":"integer"}},"required":["action"]}},
+{"name":"file_action","description":"Works with files and folders in the workspace, like Finder: make_folder (path: the new folder), move (path to the folder or path `to`), rename (path, to: the new name), duplicate (path), trash (path: into the Trash, where put_back can bring it back), put_back (path: something in the Trash, as list_folder shows it under coolui_assets/Trash), empty_trash (shows the user the Empty Trash confirmation; they can cancel; it can't be undone). The desktop shows the workspace's Desktop folder.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["make_folder","move","rename","duplicate","trash","put_back","empty_trash"]},"path":{"type":"string"},"to":{"type":"string"}},"required":["action"]}},
+{"name":"chat","description":"The game's chat, as the Chat app shows it. read: the latest messages in a channel (server, team, global, or a player's name for your whispers with them). send: posts text as the user, only after they allow it in a permission prompt that shows the exact message and where it goes (they can say no); to a player's name it's a private whisper. Roblox's chat filter and rules apply. Only send when the user asked you to.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["read","send"]},"channel":{"type":"string","description":"server (default), team, global, or a player's username or display name."},"text":{"type":"string","description":"For send."}},"required":["action"]}},
 {"name":"system_action","description":"Locks the screen, or shows the user the confirmation for Sleep, Restart or Shut Down (they can cancel). If it goes ahead, that's the end of your turn.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["lock_screen","sleep","restart","shut_down"]}},"required":["action"]}},
 {"name":"copy_to_clipboard","description":"Puts text on the user's clipboard.","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},
 {"name":"start_timer","description":"Starts a countdown in the Timer app. When it's done the user hears a chime and sees a banner.","input_schema":{"type":"object","properties":{"seconds":{"type":"integer","description":"How long, in seconds (1 to 86399)."}},"required":["seconds"]}},
@@ -21415,7 +21770,7 @@ In "notes", say in one or two short sentences what you changed.]]
 {"name":"get_batteries","description":"The charge of the PC's battery and of its wireless devices (headphones, mice, keyboards, controllers over Bluetooth or a USB receiver like Logitech's LIGHTSPEED), as the PC helper reads them, with hours left when the device says. Needs the PC helper running; Logitech devices also need Logitech G HUB running.","input_schema":{"type":"object","properties":{}}},
 {"name":"youtube_download","description":"Downloads a YouTube video onto the user's PC through the PC helper, into the YouTube app's Downloads (its library), where it then plays from the PC. query: a YouTube link, or words to search for (the top video is downloaded). It waits up to about 45 seconds; a longer download carries on by itself. open_downloads true shows the YouTube app on its Downloads tab. Needs the PC helper running.","input_schema":{"type":"object","properties":{"query":{"type":"string"},"open_downloads":{"type":"boolean"}},"required":["query"]}},
 {"name":"run_terminal","description":"Runs a line in the Terminal app, only after the user allows it in a permission prompt that shows them exactly what will run (they can say no). Terminal's commands are ls, cd, pwd, cat, echo, date, whoami, open and neofetch; anything else runs as Luau in the executor, with the game's API and the executor's functions. Use it only when no other tool can do what the user asked, and keep the code short and readable. Returns what it printed (it waits up to 15 seconds).","input_schema":{"type":"object","properties":{"code":{"type":"string","description":"A Terminal command, or Luau (it can span lines)."},"reason":{"type":"string","description":"Shown in the prompt after \"to\": what running it does for the user, like \"count the parts in the game\"."}},"required":["code","reason"]}},
-{"name":"lyric_studio","description":"Works in Lyric Studio (opening it if needed), the app where songs in Music get synced lyrics and covers. status: the open song, its lyric lines with their times, its covers, whether it was cleaned up, and every song. open_song: opens a song (song: part of its name). clean_up: has Claude Sonnet 5.5 fix the open song's lines (one sung phrase a line, misheard words fixed, the timing kept); note says anything else to fix. It costs the user a few cents and also marks instrumental breaks (••• in Music). Lyric Studio saves changes by itself a moment later; the user can press Undo Clean Up, or Revert for the lyrics from when the song was opened. save: saves the open song's lyrics right away (changes also save themselves within a couple of seconds), so Music shows them. find_covers: looks up covers online (query, or else the song's title and artist) and shows them in Lyric Studio for the user to choose from: source albums (the default) searches album covers on iTunes and Deezer, source web searches pictures on the whole web (for songs with no album, like ones from YouTube or Roblox, or when the user asks for a picture of something); target category sets the category's cover instead of the song's (category: its name, else the open song's). It returns once the user saves a cover or closes the panel. publish: shows the user Lyric Studio's Upload panel for the open song (its audio, lyrics and covers go to the public macOS in Roblox repo on GitHub, for everyone); nothing is uploaded unless the user presses Upload there, and only the repo's owner can.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["status","open_song","clean_up","save","find_covers","publish"]},"song":{"type":"string","description":"For open_song."},"note":{"type":"string","description":"For clean_up: what else to fix, like a name the singer says."},"query":{"type":"string","description":"For find_covers: what to search for."},"target":{"type":"string","enum":["song","category"],"description":"For find_covers."},"source":{"type":"string","enum":["albums","web"],"description":"For find_covers: album covers (the default for covers) or any picture on the web (the default for listening images)."},"image":{"type":"string","enum":["cover","listening"],"description":"For find_covers: the cover (default; the square picture in lists and the player) or the listening image (any shape, shown behind the lyrics while the song plays)."},"category":{"type":"string","description":"For find_covers with target category."}},"required":["action"]}}
+{"name":"lyric_studio","description":"Works in Lyric Studio (opening it if needed), the app where songs in Music get synced lyrics and covers. status: the open song, its lyric lines with their times, its covers, whether it was cleaned up, and every song. open_song: opens a song (song: part of its name). clean_up: has Claude Sonnet 5.5 fix the open song's lines (one sung phrase a line, misheard words fixed, the timing kept); note says anything else to fix. It costs the user a few cents and also marks instrumental breaks (••• in Music). Lyric Studio saves changes by itself a moment later; the user can press Undo Clean Up, or Revert for the lyrics from when the song was opened. save: saves the open song's lyrics right away (changes also save themselves within a couple of seconds), so Music shows them. find_covers: looks up covers online (query, or else the song's title and artist) and shows them in Lyric Studio for the user to choose from: source albums (the default) searches album covers on iTunes and Deezer, source web searches pictures on the whole web (for songs with no album, like ones from YouTube or Roblox, or when the user asks for a picture of something); target category sets the category's cover instead of the song's (category: its name, else the open song's). source youtube shows YouTube videos' thumbnails (query: a link, or words to search for). It returns once the user saves a cover or closes the panel (or after 3 minutes, leaving the panel open for them). publish: shows the user Lyric Studio's Upload panel for the open song (its audio, lyrics and covers go to the public macOS in Roblox repo on GitHub, for everyone); nothing is uploaded unless the user presses Upload there, and only the repo's owner can. set_cover: saves a picture you chose as the open song's cover (or with image listening its listening image; target category for the category's) without the user having to pick: url (a picture's web address) or youtube (a YouTube link, or words to find a video: its thumbnail). Use it when the user names the picture they want, like a video's thumbnail; use find_covers when they want to choose. auto_sync: Auto-Syncs the open song (Groq's Whisper writes and times its lines, replacing them); the user first allows it in a prompt, since it uses their Groq account. add_sound: adds a Roblox sound to Music as a song (sound_id: its id or link; category defaults to the sound's genre, title and artist to Roblox's) and opens it. undo_clean_up: puts back the lines from before Clean Up. revert: asks the user to confirm going back to the lyrics from when the song was opened.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["status","open_song","clean_up","save","find_covers","publish","set_cover","auto_sync","add_sound","undo_clean_up","revert"]},"song":{"type":"string","description":"For open_song."},"note":{"type":"string","description":"For clean_up: what else to fix, like a name the singer says."},"query":{"type":"string","description":"For find_covers: what to search for."},"target":{"type":"string","enum":["song","category"],"description":"For find_covers."},"source":{"type":"string","enum":["albums","web","youtube"],"description":"For find_covers: album covers (the default for covers), any picture on the web (the default for listening images), or YouTube videos' thumbnails."},"url":{"type":"string","description":"For set_cover: a picture's web address."},"youtube":{"type":"string","description":"For set_cover: a YouTube link, or words to find a video; its thumbnail is used."},"sound_id":{"type":"string","description":"For add_sound: the sound's id or link."},"title":{"type":"string","description":"For add_sound (default: Roblox's)."},"artist":{"type":"string","description":"For add_sound (default: Roblox's)."},"image":{"type":"string","enum":["cover","listening"],"description":"For find_covers: the cover (default; the square picture in lists and the player) or the listening image (any shape, shown behind the lyrics while the song plays)."},"category":{"type":"string","description":"For find_covers or set_cover with target category; for add_sound, the category to put it in."}},"required":["action"]}}
 ]]==]
 			-- What the panel says while each tool runs
 			local working = {
@@ -21428,8 +21783,14 @@ In "notes", say in one or two short sentences what you changed.]]
 				lyric_studio = function(input)
 					local action = type(input) == "table" and input.action
 					return if action == "clean_up" then "Cleaning up the lyrics…"
-						elseif action == "find_covers" or action == "publish" then "Waiting for you in Lyric Studio…"
+						elseif action == "find_covers" or action == "publish" or action == "revert" or action == "auto_sync" then "Waiting for you in Lyric Studio…"
+						elseif action == "set_cover" then "Saving the picture…"
+						elseif action == "add_sound" then "Adding the sound…"
 						else "Using Lyric Studio…"
+				end,
+				widgets = "Arranging widgets…", file_action = "Working with files…",
+				chat = function(input)
+					return if type(input) == "table" and input.action == "send" then "Waiting for you…" else "Reading the chat…"
 				end,
 			}
 
@@ -21440,9 +21801,10 @@ In "notes", say in one or two short sentences what you changed.]]
 						.. macGameName() .. "\". The user opened you from Spotlight's Ask. It's " .. now .. ". The user is "
 						.. player.DisplayName .. " (@" .. player.Name .. ").",
 					"",
-					if useTools then "You can see and use this macOS with your tools: open apps (Finder, Notes, Chat, Terminal, Music, Lyric Studio, YouTube, Timer, System Settings), play YouTube videos, Shorts and live streams, download YouTube videos to the user's PC (they show in the YouTube app's Downloads), check the battery of the PC and of its wireless devices (headphones, mice, keyboards), set timers, arrange windows, list, search, read, write and open files in the executor's workspace folder (what Finder shows), play music, work on songs' lyrics and covers in Lyric Studio, change settings (including hiding Roblox's own buttons) and copy text. When the user asks you to do something on the computer, do it with the tools, then say briefly what you did. For questions you can answer yourself, just answer."
+					if useTools then "You can see and use this macOS with your tools: open apps (Finder, Notes, Chat, Terminal, Music, Lyric Studio, YouTube, Timer, System Settings), play YouTube videos, Shorts and live streams, download YouTube videos to the user's PC (they show in the YouTube app's Downloads), check the battery of the PC and of its wireless devices (headphones, mice, keyboards), set timers, arrange windows, list, search, read, write and open files in the executor's workspace folder (what Finder shows), play music, work on songs' lyrics and covers in Lyric Studio, change settings (including hiding Roblox's own buttons and Music's style), add and remove widgets, read the game's chat and copy text. When the user asks you to do something on the computer, do it with the tools, then say briefly what you did. For questions you can answer yourself, just answer."
 						.. "\n\nTerminal: run_terminal runs a command or Luau in the Terminal app, but each time the user first sees a permission prompt with the exact code and can say no. Use it only when none of your other tools can do what they asked, keep the code short and easy to read, and give a plain reason. If they don't allow it, don't try again in another way unless they ask."
-						.. "\n\nLyric Studio: when the user asks you to fix or clean up a song's lyrics (or says the lines look wrong), use lyric_studio: status shows the open song's lines, clean_up fixes them, and the result saves itself (Lyric Studio autosaves; the user can press Undo Clean Up or Revert if they don't like it). Lines that run two sung phrases together, split a phrase in the middle, or have misheard words need a clean up; Auto-Sync's lines (straight from Whisper) always do. For covers, find_covers lets the user pick one; you can't pick for them. Songs that aren't on an album (from YouTube or Roblox, say) need source web. publish uploads to the public GitHub repo for everyone, so only use it when the user asks to publish or upload; they confirm in Lyric Studio's Upload panel."
+						.. "\n\nLyric Studio: when the user asks you to fix or clean up a song's lyrics (or says the lines look wrong), use lyric_studio: status shows the open song's lines, clean_up fixes them, and the result saves itself (Lyric Studio autosaves; the user can press Undo Clean Up or Revert if they don't like it). Lines that run two sung phrases together, split a phrase in the middle, or have misheard words need a clean up; Auto-Sync's lines (straight from Whisper) always do. For covers, find_covers lets the user pick one (it waits for them); when they name the picture they want (a YouTube video's thumbnail, say), set_cover saves it straight away. Songs that aren't on an album (from YouTube or Roblox, say) need source web. publish uploads to the public GitHub repo for everyone, so only use it when the user asks to publish or upload; they confirm in Lyric Studio's Upload panel. auto_sync makes a song's lyrics after the user allows it in a prompt (it uses their Groq account), add_sound adds a Roblox sound to Music by its id, and undo_clean_up or revert put lyrics back."
+						.. "\n\nAlso: widgets adds or removes the desktop's Clock and Batteries widgets; file_action makes folders and moves, renames, duplicates or trashes files (Empty Trash asks the user); chat reads the game's chat, and sends a message only after the user allows it in a prompt that shows the exact text."
 						else "The user has turned off your access to the desktop, so you can only answer.",
 					"",
 					if useWeb then "You can search the web for anything current or that you're unsure of; the card shows the sites you cite." else "You can't search the web.",
@@ -21494,6 +21856,11 @@ In "notes", say in one or two short sentences what you changed.]]
 				if path:lower() == macClaudeKey.file:lower() then
 					error("That file holds the user's API key, so it's off limits.", 0)
 				end
+				-- (and every other key or token macOS keeps: Groq's, GitHub's)
+				local lower = path:lower()
+				if lower:sub(1, #MACOS_FOLDER + 1) == MACOS_FOLDER:lower() .. "/" and (lower:find("api_key", 1, true) or lower:find("token", 1, true)) then
+					error("That file holds one of the user's keys, so it's off limits.", 0)
+				end
 				return path
 			end
 
@@ -21515,6 +21882,28 @@ In "notes", say in one or two short sentences what you changed.]]
 						if hours and not device.charging then ", about " .. math.round(hours) .. " h left" else ""))
 				end
 				return table.concat(parts, "; ")
+			end
+
+			-- A permission prompt's icon, like macOS's: the app Ask wants to use,
+			-- with Ask's orb on its corner
+			local function permissionIcon(appId)
+				return function(panel)
+					local holder = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(60, 56), LayoutOrder = 1, Parent = panel})
+					for _, app in ipairs(MAC_APPS) do
+						if app.id == appId then
+							macAppTile(holder, app, 52)
+						end
+					end
+					local orb = ask.orb(holder, 26)
+					orb.AnchorPoint = Vector2.new(1, 1)
+					orb.Position = UDim2.fromScale(1, 1)
+				end
+			end
+			-- Tells Spotlight's pill something changed (the status, the topic)
+			local function changedNow()
+				if ask.onChange then
+					task.spawn(ask.onChange)
+				end
 			end
 
 			local function desktopState()
@@ -21752,6 +22141,47 @@ In "notes", say in one or two short sentences what you changed.]]
 							local label = if quality == "auto" then "Auto" else quality .. "p"
 							return "YouTube's picture is now " .. label .. " (from the next video).", "Set YouTube to " .. label
 						end
+					elseif setting == "free_auto_sync_prompt" and (value == "on" or value == "off") then
+						-- On (the prompt before every Auto-Sync, the default) is the safe
+						-- way, so Claude can switch it back on by itself. Off lets free
+						-- ones go ahead unseen, so the user confirms that in a prompt whose
+						-- Allow only works after 5 seconds.
+						if value == "on" then
+							macSettings.autoSyncSkipFree = false
+							saveMacSettings()
+							return "Ask now asks before every Auto-Sync again.", "Turned the Auto-Sync prompt back on"
+						end
+						if macSettings.autoSyncSkipFree == true then
+							return "It's already off: free Auto-Syncs go ahead without asking.", "Auto-Sync prompt: already off"
+						end
+						closeSpotlight()
+						local allowed = showAlert({
+							icon = permissionIcon("settings"), width = 340, noReturn = true, holdSeconds = 5,
+							title = "“Ask” would like to stop asking before free Auto-Syncs.",
+							message = "Auto-Syncs that fit in Groq's free limits would then run without a prompt, so you wouldn't see first how much of your hourly and daily limit is left.\n\n" .. macGroqUsage.text(),
+							note = "You can turn the prompt back on in System Settings > Ask, or ask Claude to. Leave it on if your Groq key is on a paid plan.",
+							cancel = "Don't Allow", confirm = "Allow",
+						})
+						if not allowed then
+							return "The user kept the prompt, so Ask still asks before every Auto-Sync.", "Auto-Sync prompt: kept"
+						end
+						macSettings.autoSyncSkipFree = true
+						saveMacSettings()
+						return "Free Auto-Syncs now go ahead without asking (ones that may pass a free limit still ask).", "Turned off the prompt for free Auto-Syncs"
+					elseif setting == "music_style" and (value == "macos" or value == "masters" or value == "masters_lyrics") then
+						-- (Music's style switch, when Music is open; else how it opens next)
+						local labels = {macos = "macOS", masters = "Masters", masters_lyrics = "Masters lyrics"}
+						local win = musicWindow()
+						if win then
+							local status, problem = win.control("style", value)
+							if not status then
+								error(problem, 0)
+							end
+						else
+							macSettings.musicMode = value
+							saveMacSettings()
+						end
+						return "Music's style is now " .. labels[value] .. (if win then "." else " (Music opens that way)."), "Set Music to " .. labels[value]
 					end
 					error("Can't set " .. tostring(setting) .. " to " .. tostring(value), 0)
 				elseif name == "system_action" then
@@ -21796,6 +22226,179 @@ In "notes", say in one or two short sentences what you changed.]]
 					openApp("youtube", {query = query, kind = kind, autoplay = input.play == true})
 					return "Opened YouTube on “" .. query .. "”" .. (if input.play == true then " and started the top result (if the helper is running)." else "."),
 						(if input.play == true then "Playing “" else "Searched YouTube for “") .. query .. "”"
+				elseif name == "widgets" then
+					local action = input.action
+					local function describe()
+						local out = {}
+						for i, widget in ipairs(desktopWidgets.list()) do
+							table.insert(out, string.format("%d: %s, %s", i, widget.record.kind, widget.record.size))
+						end
+						return if #out == 0 then "No widgets on the desktop." else "Widgets (index: kind, size): " .. table.concat(out, "; ")
+					end
+					if action == "list" then
+						return describe(), "Looked at the widgets"
+					elseif action == "add" then
+						local kind = if input.kind == "clock" or input.kind == "batteries" then input.kind else nil
+						if not kind then
+							error("Say which widget: clock or batteries", 0)
+						end
+						local size = if input.size == "medium" then "medium" else "small"
+						desktopWidgets.add(kind, size)
+						return "Added a " .. size .. " " .. kind .. " widget. " .. describe(), "Added a " .. (if kind == "clock" then "Clock" else "Batteries") .. " widget"
+					elseif action == "remove" then
+						local widget = desktopWidgets.list()[tonumber(input.index) or 0]
+						if not widget then
+							error("There's no widget " .. tostring(input.index) .. ". " .. describe(), 0)
+						end
+						local kind = widget.record.kind
+						desktopWidgets.remove(widget)
+						return "Removed it. " .. describe(), "Removed the " .. (if kind == "clock" then "Clock" else "Batteries") .. " widget"
+					elseif action == "edit" then
+						closeSpotlight()
+						desktopWidgets.edit()
+						return "The Edit Widgets gallery is open for the user.", "Opened Edit Widgets"
+					end
+					error("Unknown widgets action: " .. tostring(action), 0)
+				elseif name == "file_action" then
+					local action = input.action
+					if action == "empty_trash" then
+						local count = macFiles.trashCount()
+						if count == 0 then
+							return "The Trash is already empty.", "Trash: already empty"
+						end
+						-- (macOS's own confirmation: the user can cancel; it can't be undone)
+						closeSpotlight()
+						local confirmed = confirmEmptyTrash()
+						return if confirmed then string.format("The user emptied the Trash (%d item%s deleted for good).", count, if count == 1 then "" else "s")
+							else "The user cancelled emptying the Trash.", if confirmed then "Emptied the Trash" else "Empty Trash: cancelled"
+					end
+					local path = cleanPath(input.path)
+					if path == "" then
+						error("Give a path in the workspace", 0)
+					elseif path == MACOS_FOLDER or path:lower() == MAC_SETTINGS_FILE:lower() then
+						error("That's macOS's own, so it stays where it is.", 0)
+					end
+					if action == "make_folder" then
+						if macFiles.exists(path) then
+							error("There's already something at \"" .. path .. "\"", 0)
+						end
+						local folder = nil
+						for part in path:gmatch("[^/]+") do
+							folder = if folder then folder .. "/" .. part else part
+							if not isfolder(folder) then
+								makefolder(folder)
+							end
+						end
+						macFiles.changed()
+						return "Made the folder " .. path, "Made the folder " .. fileName(path)
+					end
+					if not macFiles.exists(path) then
+						error("There's nothing at \"" .. path .. "\"", 0)
+					end
+					local result, problem
+					if action == "move" then
+						local to = cleanPath(input.to)
+						-- (into a folder that's there, or to a whole new path)
+						result, problem = macFiles.move(path, if to == "" or macFiles.isFolder(to) then macFiles.join(to, macFiles.name(path)) else to)
+					elseif action == "rename" then
+						result, problem = macFiles.rename(path, tostring(input.to or ""))
+					elseif action == "duplicate" then
+						result, problem = macFiles.duplicate(path)
+					elseif action == "trash" then
+						result, problem = macFiles.trash(path)
+					elseif action == "put_back" then
+						result, problem = macFiles.putBack(path)
+					else
+						error("Unknown file action: " .. tostring(action), 0)
+					end
+					if not result then
+						error(problem, 0)
+					end
+					local verbs = {move = "Moved", rename = "Renamed", duplicate = "Duplicated", trash = "Moved to the Trash", put_back = "Put back"}
+					return verbs[action] .. ": " .. path .. " is now " .. result .. (if action == "trash" then " (put_back brings it back)" else ""),
+						verbs[action] .. " " .. fileName(path)
+				elseif name == "chat" then
+					local store = getChatStore()
+					local wanted = tostring(input.channel or ""):match("^%s*(.-)%s*$")
+					local lower = wanted:lower()
+					local channel, problem = nil, nil
+					if lower == "" or lower == "server" or lower == "general" or lower == "all" then
+						channel, problem = store.server, "This game's chat isn't ready (it may not have one)."
+					elseif lower == "team" then
+						for _, candidate in ipairs(store.order) do
+							if candidate.kind == "team" then
+								channel = candidate
+							end
+						end
+						problem = "This game has no team chat for you."
+					elseif lower == "global" then
+						channel, problem = store.global, "Roblox's Global chat isn't on in this game."
+					else
+						local target, why = store.findPlayer(wanted)
+						if not target then
+							error(why, 0)
+						end
+						channel = store.whisperWith(target)
+						if not channel and input.action == "send" then
+							-- (the whisper opens once the user allows the message)
+							channel = {name = target.DisplayName, kind = "whisper", target = target}
+						end
+						problem = "There are no whispers with " .. target.DisplayName .. " yet."
+					end
+					if not channel then
+						error(problem, 0)
+					end
+					if input.action == "read" then
+						local lines = {}
+						local messages = channel.messages or {}
+						for i = math.max(1, #messages - 24), #messages do
+							local message = messages[i]
+							table.insert(lines, if message.system then "(" .. tostring(message.text) .. ")"
+								else (if message.mine then "You" else tostring(message.fromName or "Someone")) .. ": " .. tostring(message.text))
+						end
+						return if #lines == 0 then "No messages in " .. channel.name .. " yet." else channel.name .. ", oldest first:\n" .. table.concat(lines, "\n"),
+							"Read " .. channel.name .. " chat"
+					elseif input.action == "send" then
+						local text = tostring(input.text or ""):match("^%s*(.-)%s*$")
+						if text == "" then
+							error("Give the message to send", 0)
+						elseif utf8.len(text) == nil or utf8.len(text) > 200 then
+							error("A chat message is up to 200 characters of text", 0)
+						elseif store.typingOff() then
+							error("This game has turned off typing in chat.", 0)
+						end
+						local whisper = channel.kind == "whisper"
+						local where = if whisper then "privately to " .. channel.name
+							elseif channel.kind == "global" then "in Global chat (everyone playing this game)"
+							elseif channel.kind == "team" then "to your team"
+							else "to everyone in this server"
+						-- A permission prompt like macOS's, with the exact message
+						closeSpotlight()
+						local allowed = showAlert({
+							icon = permissionIcon("chat"), width = 320, noReturn = true,
+							title = "“Ask” would like to send a message in Chat.",
+							message = "Claude wants to send this as you (@" .. player.Name .. "), " .. where .. ":",
+							code = text,
+							note = "Roblox's chat filter and rules apply, and a sent message can't be taken back.",
+							cancel = "Don't Allow", confirm = "Send",
+						})
+						if not allowed then
+							return "The user didn't allow it, so nothing was sent.", "Chat: not sent"
+						end
+						if channel.target then
+							local opened, why = store.startWhisper(channel.target)
+							if not opened then
+								error(why, 0)
+							end
+							channel = opened
+						end
+						local sent, why = store.send(channel, text)
+						if not sent then
+							error(why or "Roblox didn't take the message.", 0)
+						end
+						return "Sent it " .. where .. ".", if whisper then "Whispered to " .. channel.name else "Sent a message in chat"
+					end
+					error("Unknown chat action: " .. tostring(input.action), 0)
 				elseif name == "get_batteries" then
 					local battery = macHelper.battery()
 					local pc = if battery == nil then "unknown (the PC helper isn't running)"
@@ -21890,17 +22493,7 @@ In "notes", say in one or two short sentences what you changed.]]
 					-- Spotlight gets out of the way.)
 					closeSpotlight()
 					local allowed = showAlert({
-						icon = function(panel)
-							local holder = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(60, 56), LayoutOrder = 1, Parent = panel})
-							for _, app in ipairs(MAC_APPS) do
-								if app.id == "terminal" then
-									macAppTile(holder, app, 52)
-								end
-							end
-							local orb = ask.orb(holder, 26)
-							orb.AnchorPoint = Vector2.new(1, 1)
-							orb.Position = UDim2.fromScale(1, 1)
-						end,
+						icon = permissionIcon("terminal"),
 						width = 320, noReturn = true,
 						title = "“Ask” would like to run code in Terminal.",
 						message = "Claude wants to run this to " .. reason .. ".",
@@ -21979,16 +22572,73 @@ In "notes", say in one or two short sentences what you changed.]]
 							error(problem, 0)
 						end
 						return saved, "Saved the lyrics"
-					elseif action == "find_covers" or action == "publish" then
+					elseif action == "auto_sync" then
+						local title = studio.songTitle()
+						if not title then
+							error("No song is open: open_song first.", 0)
+						elseif not studio.hasGroqKey() then
+							error("There's no Groq key yet. The user needs to press Auto-Sync in Lyric Studio and paste one (it's free at console.groq.com).", 0)
+						end
+						-- It uses the user's Groq account, so they allow it first, in a
+						-- prompt like macOS's showing how much of the free limits is left
+						-- (it sits under Spotlight: Spotlight moves). With "Auto-Sync
+						-- without asking when it's free" on (System Settings > Ask), one
+						-- that fits in the free limits goes ahead without it.
+						local length = studio.songLength()
+						local skipped = macSettings.autoSyncSkipFree == true and macGroqUsage.fitsFree(length)
+						if not skipped then
+							closeSpotlight()
+							local allowed = showAlert({
+								icon = permissionIcon("lyrics"), width = 340, noReturn = true,
+								title = "“Ask” would like to use your Groq account.",
+								message = "Auto-Sync sends “" .. title .. "” to Groq's Whisper, which writes and times its lyrics. The lines it has now are replaced.\n\n" .. macGroqUsage.text(length),
+								note = "On Groq's free plan this costs nothing (past a limit it just fails until the limit resets); on a paid plan Groq bills it.",
+								cancel = "Don't Allow", confirm = "Allow",
+							})
+							if not allowed then
+								return "The user didn't allow Auto-Sync, so nothing was sent to Groq.", "Auto-Sync: not allowed"
+							end
+						end
+						local summary, problem = studio.autoSync(function(text)
+							ask.status = text
+							changedNow()
+						end)
+						if not summary then
+							error(problem, 0)
+						end
+						return summary .. (if skipped then " (No prompt: it fit in Groq's free limits, and the user lets those go ahead without asking.)" else "")
+							.. "\nIt saves by itself in a moment. The lines now:\n" .. studio.lines(80), "Synced the lyrics"
+					elseif action == "add_sound" then
+						local song, problem = studio.addSound(input.sound_id, input.category, input.title, input.artist)
+						if not song then
+							error(problem, 0)
+						end
+						local where = if song.category then song.category.title else "Music"
+						return "Added “" .. song.title .. "” to " .. where .. " and opened it in Lyric Studio (auto_sync makes its lyrics).\n" .. studio.status(),
+							"Added “" .. song.title .. "”"
+					elseif action == "undo_clean_up" then
+						if not studio.undoCleanUp() then
+							error("There's no Clean Up to undo.", 0)
+						end
+						return "Put back the lines from before Clean Up. The lines now:\n" .. studio.lines(80), "Undid Clean Up"
+					elseif action == "find_covers" or action == "publish" or action == "set_cover" or action == "revert" then
 						local result = nil
 						local function done(text)
 							result = tostring(text or "")
 						end
-						local started, problem
+						local listening = input.image == "listening"
+						local started, problem = true, nil
 						if action == "find_covers" then
-							local listening = input.image == "listening"
-							started, problem = studio.findCovers(input.query, input.target == "category", input.category, done,
-								if input.source == "web" or (listening and input.source ~= "albums") then "web" else "albums", if listening then "listening" else "cover")
+							local source = if input.source == "web" or input.source == "youtube" then input.source
+								elseif listening and input.source ~= "albums" then "web" else "albums"
+							started, problem = studio.findCovers(input.query, input.target == "category", input.category, done, source, if listening then "listening" else "cover")
+						elseif action == "set_cover" then
+							started, problem = studio.setCover({
+								url = input.url, youtube = input.youtube, title = input.query, forCategory = input.target == "category",
+								category = input.category, mode = if listening then "listening" else "cover",
+							}, done)
+						elseif action == "revert" then
+							studio.openRevert(done)
 						else
 							started, problem = studio.publish(done)
 						end
@@ -21996,15 +22646,31 @@ In "notes", say in one or two short sentences what you changed.]]
 							error(problem, 0)
 						end
 						-- The panel is in the window, under Spotlight, so Spotlight gets
-						-- out of the way (it comes back with the answer)
+						-- out of the way (it comes back with the answer). While it waits
+						-- for the user, the pill says what for; after a while it stops
+						-- waiting and leaves the panel open for them.
 						closeSpotlight()
-						while result == nil and not ask.stopped and alive and not win.closed do
+						local topic = ask.topic
+						ask.topic = if action == "set_cover" then "Saving the picture"
+							elseif action == "revert" then "Confirm Revert in Lyric Studio"
+							elseif action == "publish" then "Press Upload in Lyric Studio"
+							else "Pick a picture, then Save"
+						changedNow()
+						local deadline = os.clock() + (if action == "set_cover" then 60 else 180)
+						while result == nil and not ask.stopped and alive and not win.closed and os.clock() < deadline do
 							task.wait(0.1)
 						end
+						ask.topic = topic
+						changedNow()
 						if result == nil then
-							result = if win.closed then "Lyric Studio was closed." else "Stopped before the user chose."
+							result = if win.closed then "Lyric Studio was closed."
+								elseif ask.stopped then "Stopped before the user chose."
+								else "The user hasn't answered yet: the panel is still open in Lyric Studio for them, so tell them what to do there."
 						end
-						local line = if action == "find_covers" then (if result:find("saved a cover") then "Saved a cover" else "Showed covers to choose from")
+						local saved = result:find(" saved a ", 1, true) ~= nil
+						local line = if action == "find_covers" then (if saved then "Saved a picture" else "Showed pictures to choose from")
+							elseif action == "set_cover" then (if saved then "Saved the picture" else "Picture: not saved")
+							elseif action == "revert" then (if result:find("reverted", 1, true) then "Reverted the lyrics" else "Revert: kept the lyrics")
 							else (if result:find("^Uploaded") then "Uploaded to GitHub" else "Upload: not done")
 						return result, line
 					end
@@ -22428,7 +23094,10 @@ In "notes", say in one or two short sentences what you changed.]]
 	-- the Apple menu's Lock Screen does.)
 	macDev.desktop = {
 		api = desktop, root = root, windows = windows, widgets = desktopWidgets, ask = ask,
-		openApp = openApp, notify = notify, showContextMenu = showContextMenu, scale = getScale,
+		openApp = openApp, notify = notify, showContextMenu = showContextMenu, closeMenu = closeMenu, scale = getScale,
+		isMenuOpen = function()
+			return openMenu ~= nil
+		end,
 		lock = function()
 			finish("lock")
 		end,
@@ -22601,6 +23270,9 @@ end
 -- (dev hooks: the parts of macOS that live outside the desktop)
 macDev.settings, macDev.saveSettings = macSettings, saveMacSettings
 macDev.helper, macDev.sounds, macDev.files, macDev.topBar = macHelper, macSounds, macFiles, macTopBar
+macDev.groqUsage, macDev.groqFree = macGroqUsage, macGroqUsage.free
+-- (the anti-AFK: its Idled handler, and whether a right click just now was its own)
+macDev.antiAfk, macDev.justVirtualClick = macAntiAfk.connection, macAntiAfk.justClicked
 
 local function runMacOS(assets, startup)
 	local session = createMacSession(assets, startup ~= nil)
@@ -23315,7 +23987,7 @@ end
 -- 6. RESTORE EVERYTHING
 -- ==========================================
 isSpinning = false
-antiAfk:Disconnect()
+macAntiAfk.connection:Disconnect()
 RunService:UnbindFromRenderStep("CustomCameraSway")
 for _, connection in ipairs(rankListConnections) do
 	connection:Disconnect()

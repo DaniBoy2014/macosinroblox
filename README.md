@@ -30,15 +30,39 @@ screen with Liquid Glass, then a desktop:
   bar then become one card (headings, lists, the sites it searched) with a
   ripple of light spreading through it, and you can ask follow-ups from its
   bottom row. Claude can search the web and use the desktop: open apps,
-  arrange windows, read, write and open files in the workspace, play music,
-  check the battery of your PC and your wireless devices (headphones, mice,
-  keyboards), download YouTube videos into the YouTube app's Downloads, and
-  change settings, including **Hide Roblox's buttons**, Listening Images and
-  YouTube's picture size (Sleep, Restart and Shut Down still ask you first).
-  It can also run code in Terminal, but only after a permission prompt like
-  macOS's: *"Ask" would like to run code in Terminal.*, with why, the exact
-  code, and **Don't Allow** / **Allow** (Return can't allow it; only a click
-  can). Code that touches your keys is refused before it's even asked. Ask
+  arrange windows, read, write and open files in the workspace, make folders
+  and move, rename, duplicate or trash files (Empty Trash still asks you),
+  play music and switch Music's style, check the battery of your PC and your
+  wireless devices (headphones, mice, keyboards), download YouTube videos into
+  the YouTube app's Downloads, add or remove widgets, read the game's chat,
+  and change settings, including **Hide Roblox's buttons**, Listening Images
+  and YouTube's picture size (Sleep, Restart and Shut Down still ask you
+  first). In Lyric Studio it can open songs, add a Roblox sound by its id,
+  clean up lyrics (or undo that, or revert), find covers for you to pick, or
+  save one you name straight away, like a YouTube video's thumbnail ("use the
+  thumbnail of this video as the cover"). Some things only happen after a
+  permission prompt like macOS's, each showing exactly what will happen, with
+  **Don't Allow** / **Allow** (Return can't allow it; only a click can):
+  - running code in Terminal (*"Ask" would like to run code in Terminal.*,
+    with why and the exact code),
+  - Auto-Sync (*"Ask" would like to use your Groq account.*: it uses your Groq
+    key; the prompt shows the song's length and how much of Groq's free
+    limits Auto-Sync has used: 2 hours of audio an hour and 8 a day, plus the
+    requests Groq says are left today). Groq's free plan never bills (past a
+    limit it just says no until it resets); a paid plan is billed for all of
+    it. System Settings > Ask > **Auto-Sync without asking when it's free**
+    (off unless you switch it on) lets ones that fit in the free limits go
+    ahead without the prompt. Ask can switch that prompt back on by itself,
+    but turning it off needs your OK in a prompt whose Allow only works after
+    5 seconds,
+  - sending a chat message (*"Ask" would like to send a message in Chat.*,
+    with the exact text and where it goes).
+
+  Code that touches your keys is refused before it's even asked, and Ask's
+  file tools can't read your Claude, Groq or GitHub keys. While Ask waits for
+  you in Lyric Studio (picking a cover, confirming Revert or Upload), its pill
+  says what it's waiting for; after 3 minutes it stops waiting and leaves the
+  panel open. Ask
   has its own sounds: one when you send a question, one when Claude starts
   working on it (searching or using the desktop), and one when the answer comes
 - Wi-Fi and battery menus in Liquid Glass. With the PC helper running (see
@@ -132,6 +156,8 @@ screen with Liquid Glass, then a desktop:
   helper running on your PC (see below)
 - a background switch between the Tahoe wallpaper and the 3D scene
 - anti-AFK while it's open, so Roblox's 20-minute idle kick doesn't end it
+  (its virtual right click no longer opens the desktop's right-click menu
+  while you're in another window)
 
 ## Run it
 
@@ -427,10 +453,14 @@ Python:
 - **Find Covers…** (in Cover) looks up album covers on iTunes and Deezer (no
   key needed) for the song's title and artist, or whatever you type, and shows
   them to choose from. The button next to the search box switches between
-  **Albums** and **Web**: Web searches pictures on the whole web (Bing's image
-  search), for songs that aren't on an album, like ones from YouTube or Roblox.
-  The one you pick goes into the square like any picture. Ask can look either
-  way ("find a cover for this on the web"); you still choose.
+  **Albums**, **Web** and **YouTube**: Web searches pictures on the whole web
+  (Bing's image search), for songs that aren't on an album, like ones from
+  YouTube or Roblox; YouTube shows videos' thumbnails (paste a video's link,
+  or search YouTube with the PC helper running). **YouTube…** in Cover goes
+  straight there. The one you pick goes into the square like any picture (drag
+  a wide thumbnail to pick the part that shows). Ask can look any of these
+  ways ("find a cover for this on the web") and you choose, or, when you name
+  the picture, it saves it itself ("use this video's thumbnail as the cover").
 - Click a **category's name** in the sidebar to give the category a cover the
   same way. It's saved as `cover-<id>.png` in the category's folder and named
   in its `info.json`; songs without a cover of their own show it.
