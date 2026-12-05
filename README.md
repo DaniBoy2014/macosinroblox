@@ -30,10 +30,17 @@ screen with Liquid Glass, then a desktop:
   bar then become one card (headings, lists, the sites it searched) with a
   ripple of light spreading through it, and you can ask follow-ups from its
   bottom row. Claude can search the web and use the desktop: open apps,
-  arrange windows, read, write and open files in the workspace, play music and
-  change settings (Sleep, Restart and Shut Down still ask you first). Ask has
-  its own sounds: one when you send a question, one when Claude starts working
-  on it (searching or using the desktop), and one when the answer comes
+  arrange windows, read, write and open files in the workspace, play music,
+  check the battery of your PC and your wireless devices (headphones, mice,
+  keyboards), download YouTube videos into the YouTube app's Downloads, and
+  change settings, including **Hide Roblox's buttons**, Listening Images and
+  YouTube's picture size (Sleep, Restart and Shut Down still ask you first).
+  It can also run code in Terminal, but only after a permission prompt like
+  macOS's: *"Ask" would like to run code in Terminal.*, with why, the exact
+  code, and **Don't Allow** / **Allow** (Return can't allow it; only a click
+  can). Code that touches your keys is refused before it's even asked. Ask
+  has its own sounds: one when you send a question, one when Claude starts
+  working on it (searching or using the desktop), and one when the answer comes
 - Wi-Fi and battery menus in Liquid Glass. With the PC helper running (see
   below) they show your PC's real battery (level, charging, time left; none
   on a desktop PC, like a desktop Mac) and network (the Wi-Fi network's name

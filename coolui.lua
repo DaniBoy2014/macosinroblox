@@ -7416,7 +7416,13 @@ local function createMacDesktop(session)
 	-- countdown? (seconds)}. With a countdown, `message` is a function of the
 	-- seconds left, and the alert confirms itself when it runs out. Return
 	-- confirms and Escape cancels. Yields; returns confirmed, checked.
+	-- For a permission prompt (like macOS's “"App" would like to…”):
+	-- icon = function(parent) making the icon (LayoutOrder 1) instead of the
+	-- Apple logo, cancel = "Don't Allow", code = what will run (shown in a
+	-- Terminal-style box), note = small print under it, width, and
+	-- noReturn = true so Return can't approve it by accident.
 	local alertOpen = false
+	local currentAlert = nil -- {title, answer(yes)} while one is up (for the dev hooks)
 	function showAlert(spec)
 		if alertOpen then
 			return false, false
@@ -7426,9 +7432,10 @@ local function createMacDesktop(session)
 		local checked = spec.checkbox ~= nil and spec.checkbox.value == true
 		local result = nil
 		local blocker = macButton(overlay, {Size = UDim2.fromScale(1, 1), ZIndex = 20})
+		local width = spec.width or 280
 		local holder = macNew("Frame", {
 			BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.42),
-			Size = UDim2.fromOffset(280, 0), AutomaticSize = Enum.AutomaticSize.Y, ZIndex = 21, Parent = overlay,
+			Size = UDim2.fromOffset(width, 0), AutomaticSize = Enum.AutomaticSize.Y, ZIndex = 21, Parent = overlay,
 		})
 		local popScale = macNew("UIScale", {Scale = 0.88, Parent = holder})
 		macNew("ImageLabel", {
@@ -7450,7 +7457,11 @@ local function createMacDesktop(session)
 			SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Center,
 			Padding = UDim.new(0, 8), Parent = panel,
 		})
-		macImage(panel, I.apple, 44, C.ink, {LayoutOrder = 1})
+		if spec.icon then
+			spec.icon(panel)
+		else
+			macImage(panel, I.apple, 44, C.ink, {LayoutOrder = 1})
+		end
 		macLabel(panel, spec.title, 14, Enum.FontWeight.Bold, C.ink, {
 			Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
 			TextXAlignment = Enum.TextXAlignment.Center, LayoutOrder = 2,
@@ -7463,8 +7474,31 @@ local function createMacDesktop(session)
 			Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
 			TextXAlignment = Enum.TextXAlignment.Center, LayoutOrder = 3,
 		})
+		if spec.code then
+			-- What will run, as Terminal shows it (scrolls when it's long)
+			local code = tostring(spec.code)
+			local inner = width - 36 - 20
+			local measured = game:GetService("TextService"):GetTextSize(code, 12, Enum.Font.RobotoMono, Vector2.new(inner, 100000))
+			local box = macNew("ScrollingFrame", {
+				BackgroundColor3 = Color3.fromRGB(30, 30, 32), BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, math.min(150, measured.Y + 16)),
+				CanvasSize = UDim2.fromOffset(0, measured.Y + 16), ScrollBarThickness = 4, ScrollBarImageColor3 = Color3.new(1, 1, 1),
+				ScrollBarImageTransparency = 0.6, ScrollingDirection = Enum.ScrollingDirection.Y, LayoutOrder = 4, Parent = panel,
+			})
+			macCorner(box, 8)
+			macNew("TextLabel", {
+				BackgroundTransparency = 1, Position = UDim2.fromOffset(10, 8), Size = UDim2.new(1, -20, 0, measured.Y),
+				Text = code, TextColor3 = Color3.fromRGB(230, 230, 230), FontFace = Font.new("rbxasset://fonts/families/RobotoMono.json"),
+				TextSize = 12, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Parent = box,
+			})
+		end
+		if spec.note then
+			macLabel(panel, spec.note, 11, Enum.FontWeight.Regular, C.inkSoft, {
+				Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
+				TextXAlignment = Enum.TextXAlignment.Center, LayoutOrder = 5,
+			})
+		end
 		if spec.checkbox then
-			local row = macButton(panel, {Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 4})
+			local row = macButton(panel, {Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 6})
 			local box = macNew("Frame", {
 				BorderSizePixel = 0, Position = UDim2.fromOffset(0, 1), Size = UDim2.fromOffset(15, 15),
 				BackgroundColor3 = if checked then C.accent else C.surface, Parent = row,
@@ -7485,7 +7519,7 @@ local function createMacDesktop(session)
 			end)
 		end
 		-- Cancel and the confirm button, side by side (Tahoe's capsules)
-		local buttons = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 5, Parent = panel})
+		local buttons = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 7, Parent = panel})
 		local function alertButton(text, primary, side)
 			local button = macButton(buttons, {
 				AnchorPoint = Vector2.new(side, 0), Position = UDim2.fromScale(side, 0), Size = UDim2.new(0.5, -4, 1, 0),
@@ -7497,17 +7531,20 @@ local function createMacDesktop(session)
 			})
 			return button
 		end
-		alertButton("Cancel", false, 0).MouseButton1Click:Connect(function()
+		alertButton(spec.cancel or "Cancel", false, 0).MouseButton1Click:Connect(function()
 			result = result or "cancel"
 		end)
 		alertButton(spec.confirm, true, 1).MouseButton1Click:Connect(function()
 			result = result or "confirm"
 		end)
+		currentAlert = {title = spec.title, answer = function(yes)
+			result = result or (if yes then "confirm" else "cancel")
+		end}
 		local keys = UserInputService.InputBegan:Connect(function(input, processed)
 			if processed then
 				return
 			end
-			if input.KeyCode == Enum.KeyCode.Return or input.KeyCode == Enum.KeyCode.KeypadEnter then
+			if (input.KeyCode == Enum.KeyCode.Return or input.KeyCode == Enum.KeyCode.KeypadEnter) and not spec.noReturn then
 				result = result or "confirm"
 			elseif input.KeyCode == Enum.KeyCode.Escape then
 				result = result or "cancel"
@@ -7529,6 +7566,7 @@ local function createMacDesktop(session)
 			end
 		end
 		keys:Disconnect()
+		currentAlert = nil
 		local close = tween(popScale, 0.12, {Scale = 0.92}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
 		close.Completed:Wait()
 		holder:Destroy()
@@ -7681,6 +7719,18 @@ local function createMacDesktop(session)
 	local desktopFiles = {}
 	-- The desktop's widgets (see Widgets): their live glass, redrawn with the Dock's
 	local desktopWidgets = {glasses = {}}
+	-- Hides or shows Roblox's own buttons in the top-left corner (System
+	-- Settings > Roblox, and Ask): saved, then the menu bar and the widgets
+	-- move to suit
+	local function setRobloxButtonsHidden(on)
+		macSettings.hideTopBar = on == true
+		saveMacSettings()
+		macTopBar.set(on == true)
+		layoutMenuLeft()
+		if desktopWidgets.restyle then
+			desktopWidgets.restyle()
+		end
+	end
 	local standardMenus = {
 		{"File", function()
 			-- New things go in the front Finder window's folder, else on the desktop
@@ -8962,7 +9012,11 @@ local function createMacDesktop(session)
 				macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Parent = scroller})
 				local order = 0
 				local lineCount = 0
+				local capture = nil -- while Ask runs something: what it prints
 				local function line(text, color)
+					if capture then
+						table.insert(capture, tostring(text))
+					end
 					order += 1
 					lineCount += 1
 					macNew("TextLabel", {
@@ -9173,6 +9227,30 @@ local function createMacDesktop(session)
 					else
 						runLuau(trimmed)
 					end
+				end
+
+				-- For Ask (after the user allowed it): runs a line as if it were
+				-- typed, and returns what it printed (and whether it finished
+				-- within `seconds`; anything still running carries on)
+				win.terminal = {}
+				function win.terminal.run(command, seconds)
+					local printed = {}
+					capture = printed
+					local finished = false
+					task.spawn(function()
+						submit(command)
+						finished = true
+					end)
+					local deadline = os.clock() + (seconds or 15)
+					while not finished and os.clock() < deadline and not win.closed do
+						task.wait()
+					end
+					if capture == printed then
+						capture = nil
+					end
+					table.remove(printed, 1) -- (the prompt line with the command)
+					scroller.CanvasPosition = Vector2.new(0, scroller.AbsoluteCanvasSize.Y)
+					return table.concat(printed, "\n"), finished
 				end
 
 				input.FocusLost:Connect(function(enterPressed)
@@ -19507,16 +19585,7 @@ In "notes", say in one or two short sentences what you changed.]]
 				panes.Roblox = function(pane)
 					local row = group(pane, 0, 1)[1]
 					macLabel(row, "Hide Roblox's buttons", 14, Enum.FontWeight.Regular, C.ink, {Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -80, 1, 0)})
-					local toggle = macToggle(row, macSettings.hideTopBar == true, function(on)
-						macSettings.hideTopBar = on
-						saveMacSettings()
-						macTopBar.set(on)
-						layoutMenuLeft()
-						-- (widgets keep out from under Roblox's buttons while they show)
-						if desktopWidgets.restyle then
-							desktopWidgets.restyle()
-						end
-					end)
+					local toggle = macToggle(row, macSettings.hideTopBar == true, setRobloxButtonsHidden)
 					toggle.button.AnchorPoint = Vector2.new(1, 0.5)
 					toggle.button.Position = UDim2.new(1, -14, 0.5, 0)
 					macLabel(pane, "Hides Roblox's menu, chat and voice buttons in the top-left corner while macOS is up, so the menu bar starts at the edge. "
@@ -21254,11 +21323,14 @@ In "notes", say in one or two short sentences what you changed.]]
 {"name":"write_file","description":"Writes a text file in the workspace, making it (and its folders) if needed. overwrite replaces what's in the file, so only overwrite an existing file when the user asked for that; append adds to the end.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"string","enum":["overwrite","append"]}},"required":["path","content","mode"]}},
 {"name":"open_file","description":"Opens a file or folder in the app that shows it: text in Notes, images in Preview, audio in Music, folders in Finder.","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
 {"name":"music","description":"Controls the Music app, opening it if needed: play (a song or a whole category whose name contains song, or carry on), pause, next, previous, or status. Returns what's playing, the categories and every song.","input_schema":{"type":"object","properties":{"command":{"type":"string","enum":["play","pause","next","previous","status"]},"song":{"type":"string","description":"For play: part of a song's name, or a category's (like lofi) to play all of it."}},"required":["command"]}},
-{"name":"change_setting","description":"Changes a setting. appearance: light or dark. background: wallpaper (the Tahoe wallpaper) or scene (the live 3D game world behind the desktop). wifi: on or off (off shows Ethernet). startup_screen: on or off (the Apple logo screen when macOS loads).","input_schema":{"type":"object","properties":{"setting":{"type":"string","enum":["appearance","background","wifi","startup_screen"]},"value":{"type":"string","enum":["light","dark","wallpaper","scene","on","off"]}},"required":["setting","value"]}},
+{"name":"change_setting","description":"Changes a setting. appearance: light or dark. background: wallpaper (the Tahoe wallpaper) or scene (the live 3D game world behind the desktop). wifi: on or off (off shows Ethernet). startup_screen: on or off (the Apple logo screen when macOS loads). hide_roblox_buttons: on hides Roblox's own menu, chat and voice buttons in the top-left corner while macOS is up (Esc still opens Roblox's menu), off brings them back. listening_images: on or off (the pictures behind the lyrics in Music and Masters). youtube_quality: auto, 576, 432, 360 or 270 (the YouTube app's picture size, from the next video).","input_schema":{"type":"object","properties":{"setting":{"type":"string","enum":["appearance","background","wifi","startup_screen","hide_roblox_buttons","listening_images","youtube_quality"]},"value":{"type":"string","enum":["light","dark","wallpaper","scene","on","off","auto","576","432","360","270"]}},"required":["setting","value"]}},
 {"name":"system_action","description":"Locks the screen, or shows the user the confirmation for Sleep, Restart or Shut Down (they can cancel). If it goes ahead, that's the end of your turn.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["lock_screen","sleep","restart","shut_down"]}},"required":["action"]}},
 {"name":"copy_to_clipboard","description":"Puts text on the user's clipboard.","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},
 {"name":"start_timer","description":"Starts a countdown in the Timer app. When it's done the user hears a chime and sees a banner.","input_schema":{"type":"object","properties":{"seconds":{"type":"integer","description":"How long, in seconds (1 to 86399)."}},"required":["seconds"]}},
 {"name":"youtube","description":"Opens the YouTube app on a search or a YouTube link. With play true it plays the top result (or the link). kind picks videos, Shorts or live streams. Watching needs the PC helper (macos_helper.py) running on the user's PC; if it isn't, the app shows how to start it.","input_schema":{"type":"object","properties":{"query":{"type":"string","description":"What to search for, or a YouTube link."},"kind":{"type":"string","enum":["video","shorts","live"]},"play":{"type":"boolean"}},"required":["query"]}},
+{"name":"get_batteries","description":"The charge of the PC's battery and of its wireless devices (headphones, mice, keyboards, controllers over Bluetooth or a USB receiver like Logitech's LIGHTSPEED), as the PC helper reads them, with hours left when the device says. Needs the PC helper running; Logitech devices also need Logitech G HUB running.","input_schema":{"type":"object","properties":{}}},
+{"name":"youtube_download","description":"Downloads a YouTube video onto the user's PC through the PC helper, into the YouTube app's Downloads (its library), where it then plays from the PC. query: a YouTube link, or words to search for (the top video is downloaded). It waits up to about 45 seconds; a longer download carries on by itself. open_downloads true shows the YouTube app on its Downloads tab. Needs the PC helper running.","input_schema":{"type":"object","properties":{"query":{"type":"string"},"open_downloads":{"type":"boolean"}},"required":["query"]}},
+{"name":"run_terminal","description":"Runs a line in the Terminal app, only after the user allows it in a permission prompt that shows them exactly what will run (they can say no). Terminal's commands are ls, cd, pwd, cat, echo, date, whoami, open and neofetch; anything else runs as Luau in the executor, with the game's API and the executor's functions. Use it only when no other tool can do what the user asked, and keep the code short and readable. Returns what it printed (it waits up to 15 seconds).","input_schema":{"type":"object","properties":{"code":{"type":"string","description":"A Terminal command, or Luau (it can span lines)."},"reason":{"type":"string","description":"Shown in the prompt after \"to\": what running it does for the user, like \"count the parts in the game\"."}},"required":["code","reason"]}},
 {"name":"lyric_studio","description":"Works in Lyric Studio (opening it if needed), the app where songs in Music get synced lyrics and covers. status: the open song, its lyric lines with their times, its covers, whether it was cleaned up, and every song. open_song: opens a song (song: part of its name). clean_up: has Claude Sonnet 5.5 fix the open song's lines (one sung phrase a line, misheard words fixed, the timing kept); note says anything else to fix. It costs the user a few cents and also marks instrumental breaks (••• in Music). Lyric Studio saves changes by itself a moment later; the user can press Undo Clean Up, or Revert for the lyrics from when the song was opened. save: saves the open song's lyrics right away (changes also save themselves within a couple of seconds), so Music shows them. find_covers: looks up covers online (query, or else the song's title and artist) and shows them in Lyric Studio for the user to choose from: source albums (the default) searches album covers on iTunes and Deezer, source web searches pictures on the whole web (for songs with no album, like ones from YouTube or Roblox, or when the user asks for a picture of something); target category sets the category's cover instead of the song's (category: its name, else the open song's). It returns once the user saves a cover or closes the panel. publish: shows the user Lyric Studio's Upload panel for the open song (its audio, lyrics and covers go to the public macOS in Roblox repo on GitHub, for everyone); nothing is uploaded unless the user presses Upload there, and only the repo's owner can.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["status","open_song","clean_up","save","find_covers","publish"]},"song":{"type":"string","description":"For open_song."},"note":{"type":"string","description":"For clean_up: what else to fix, like a name the singer says."},"query":{"type":"string","description":"For find_covers: what to search for."},"target":{"type":"string","enum":["song","category"],"description":"For find_covers."},"source":{"type":"string","enum":["albums","web"],"description":"For find_covers: album covers (the default for covers) or any picture on the web (the default for listening images)."},"image":{"type":"string","enum":["cover","listening"],"description":"For find_covers: the cover (default; the square picture in lists and the player) or the listening image (any shape, shown behind the lyrics while the song plays)."},"category":{"type":"string","description":"For find_covers with target category."}},"required":["action"]}}
 ]]==]
 			-- What the panel says while each tool runs
@@ -21268,6 +21340,7 @@ In "notes", say in one or two short sentences what you changed.]]
 				write_file = "Writing a file…", open_file = "Opening a file…", music = "Using Music…",
 				change_setting = "Changing a setting…", system_action = "Waiting for you…", copy_to_clipboard = "Copying…",
 				youtube = "Opening YouTube…", start_timer = "Setting a timer…",
+				get_batteries = "Checking batteries…", youtube_download = "Downloading from YouTube…", run_terminal = "Waiting for you…",
 				lyric_studio = function(input)
 					local action = type(input) == "table" and input.action
 					return if action == "clean_up" then "Cleaning up the lyrics…"
@@ -21283,7 +21356,8 @@ In "notes", say in one or two short sentences what you changed.]]
 						.. macGameName() .. "\". The user opened you from Spotlight's Ask. It's " .. now .. ". The user is "
 						.. player.DisplayName .. " (@" .. player.Name .. ").",
 					"",
-					if useTools then "You can see and use this macOS with your tools: open apps (Finder, Notes, Chat, Terminal, Music, Lyric Studio, YouTube, Timer, System Settings), play YouTube videos, Shorts and live streams, set timers, arrange windows, list, search, read, write and open files in the executor's workspace folder (what Finder shows), play music, work on songs' lyrics and covers in Lyric Studio, change settings and copy text. When the user asks you to do something on the computer, do it with the tools, then say briefly what you did. For questions you can answer yourself, just answer."
+					if useTools then "You can see and use this macOS with your tools: open apps (Finder, Notes, Chat, Terminal, Music, Lyric Studio, YouTube, Timer, System Settings), play YouTube videos, Shorts and live streams, download YouTube videos to the user's PC (they show in the YouTube app's Downloads), check the battery of the PC and of its wireless devices (headphones, mice, keyboards), set timers, arrange windows, list, search, read, write and open files in the executor's workspace folder (what Finder shows), play music, work on songs' lyrics and covers in Lyric Studio, change settings (including hiding Roblox's own buttons) and copy text. When the user asks you to do something on the computer, do it with the tools, then say briefly what you did. For questions you can answer yourself, just answer."
+						.. "\n\nTerminal: run_terminal runs a command or Luau in the Terminal app, but each time the user first sees a permission prompt with the exact code and can say no. Use it only when none of your other tools can do what they asked, keep the code short and easy to read, and give a plain reason. If they don't allow it, don't try again in another way unless they ask."
 						.. "\n\nLyric Studio: when the user asks you to fix or clean up a song's lyrics (or says the lines look wrong), use lyric_studio: status shows the open song's lines, clean_up fixes them, and the result saves itself (Lyric Studio autosaves; the user can press Undo Clean Up or Revert if they don't like it). Lines that run two sung phrases together, split a phrase in the middle, or have misheard words need a clean up; Auto-Sync's lines (straight from Whisper) always do. For covers, find_covers lets the user pick one; you can't pick for them. Songs that aren't on an album (from YouTube or Roblox, say) need source web. publish uploads to the public GitHub repo for everyone, so only use it when the user asks to publish or upload; they confirm in Lyric Studio's Upload panel."
 						else "The user has turned off your access to the desktop, so you can only answer.",
 					"",
@@ -21339,6 +21413,26 @@ In "notes", say in one or two short sentences what you changed.]]
 				return path
 			end
 
+			-- The wireless devices the PC helper sees, with their charge, in a line
+			local function deviceBatteries()
+				local status = macHelper.status
+				if not status then
+					return "unknown (the PC helper isn't running)"
+				elseif type(status.devices) ~= "table" then
+					return "unknown (the PC helper is an old version; the new macos_helper.py reads them)"
+				elseif #status.devices == 0 then
+					return "none with a battery (Logitech devices need Logitech G HUB running)"
+				end
+				local parts = {}
+				for _, device in ipairs(status.devices) do
+					local hours = tonumber(device.hours_left)
+					table.insert(parts, string.format("%s (%s, %s): %d%%%s%s", tostring(device.name), tostring(device.kind or "device"),
+						tostring(device.via or "wireless"), tonumber(device.percent) or 0, if device.charging then ", charging" else "",
+						if hours and not device.charging then ", about " .. math.round(hours) .. " h left" else ""))
+				end
+				return table.concat(parts, "; ")
+			end
+
 			local function desktopState()
 				local out = {}
 				local network = macReadNetwork()
@@ -21352,6 +21446,7 @@ In "notes", say in one or two short sentences what you changed.]]
 				table.insert(out, "Battery: " .. (if battery == nil then "unknown (the PC helper isn't running)" elseif battery == false then "none (the PC has no battery)"
 					else battery.percent .. "%" .. (if battery.charging then ", charging" elseif battery.plugged then ", plugged in" else ", on battery")
 						.. (if battery.minutes_left then string.format(", %d:%02d left", battery.minutes_left // 60, battery.minutes_left % 60) else "")))
+				table.insert(out, "Wireless devices: " .. deviceBatteries())
 				table.insert(out, string.format("Screen: %d x %d pixels", screen.X, screen.Y))
 				local music = musicWindow()
 				local status = if music then music.control("status") else nil
@@ -21551,6 +21646,28 @@ In "notes", say in one or two short sentences what you changed.]]
 						macSettings.startupScreen = value == "on"
 						saveMacSettings()
 						return "The startup screen is now " .. value, "Turned the startup screen " .. value
+					elseif setting == "hide_roblox_buttons" and (value == "on" or value == "off") then
+						setRobloxButtonsHidden(value == "on")
+						return if value == "on" then "Roblox's buttons are hidden (Esc still opens Roblox's menu)." else "Roblox's buttons are back.",
+							if value == "on" then "Hid Roblox's buttons" else "Showed Roblox's buttons"
+					elseif setting == "listening_images" and (value == "on" or value == "off") then
+						-- (Music's own switch: its lyrics and Masters' Now Playing follow it)
+						local bridge = macMasters.bridge()
+						if bridge.setListening then
+							bridge.setListening(value == "on")
+						else
+							macSettings.listeningImages = value == "on"
+							saveMacSettings()
+						end
+						return "Listening images are now " .. value, "Turned listening images " .. value
+					elseif setting == "youtube_quality" then
+						local quality = if value == "auto" then "auto" else tonumber(value)
+						if quality == "auto" or table.find({576, 432, 360, 270}, quality) then
+							macSettings.youtubeQuality = quality
+							saveMacSettings()
+							local label = if quality == "auto" then "Auto" else quality .. "p"
+							return "YouTube's picture is now " .. label .. " (from the next video).", "Set YouTube to " .. label
+						end
 					end
 					error("Can't set " .. tostring(setting) .. " to " .. tostring(value), 0)
 				elseif name == "system_action" then
@@ -21595,6 +21712,152 @@ In "notes", say in one or two short sentences what you changed.]]
 					openApp("youtube", {query = query, kind = kind, autoplay = input.play == true})
 					return "Opened YouTube on “" .. query .. "”" .. (if input.play == true then " and started the top result (if the helper is running)." else "."),
 						(if input.play == true then "Playing “" else "Searched YouTube for “") .. query .. "”"
+				elseif name == "get_batteries" then
+					local battery = macHelper.battery()
+					local pc = if battery == nil then "unknown (the PC helper isn't running)"
+						elseif battery == false then "none (it's a desktop PC)"
+						else battery.percent .. "%" .. (if battery.charging then ", charging" elseif battery.plugged then ", plugged in" else ", on battery")
+					return "This PC's battery: " .. pc .. "\nWireless devices: " .. deviceBatteries(), "Checked the batteries"
+				elseif name == "youtube_download" then
+					local query = tostring(input.query or ""):match("^%s*(.-)%s*$")
+					if query == "" then
+						error("Give a YouTube link, or words to search for", 0)
+					end
+					if not macHelper.json("ping") then
+						error("The PC helper isn't running, so nothing can be downloaded. The user needs to run macos_helper.py on their PC (the YouTube app shows how).", 0)
+					end
+					local HttpService = game:GetService("HttpService")
+					local id = query:match("youtu%.be/([%w_%-]+)") or query:match("[?&]v=([%w_%-]+)") or query:match("/shorts/([%w_%-]+)")
+						or query:match("/live/([%w_%-]+)") or query:match("/embed/([%w_%-]+)")
+					local title = nil
+					if id and #id >= 11 then
+						id = id:sub(1, 11)
+					else
+						ask.status = "Searching YouTube…"
+						if ask.onChange then
+							task.spawn(ask.onChange)
+						end
+						local found = macHelper.json("search?type=video&limit=1&q=" .. HttpService:UrlEncode(query))
+						local first = found and type(found.results) == "table" and found.results[1]
+						if not first then
+							error("YouTube found no video for “" .. query .. "”", 0)
+						end
+						id, title = first.id, first.title
+					end
+					if not macHelper.json("download?id=" .. id) then
+						error("The PC helper couldn't start the download", 0)
+					end
+					-- Wait for it (saying how far it's got), up to about 45 seconds
+					local item = nil
+					local deadline = os.clock() + 45
+					repeat
+						local list = macHelper.json("downloads")
+						item = nil
+						for _, entry in ipairs(list and type(list.downloads) == "table" and list.downloads or {}) do
+							if entry.id == id then
+								item = entry
+							end
+						end
+						if item and item.title and item.title ~= "" then
+							title = item.title
+						end
+						if item and (item.state == "done" or item.state == "failed") then
+							break
+						end
+						ask.status = "Downloading “" .. (title or id) .. "”" .. (if item and tonumber(item.percent) then " " .. math.floor(item.percent) .. "%" else "") .. "…"
+						if ask.onChange then
+							task.spawn(ask.onChange)
+						end
+						task.wait(1.5)
+					until os.clock() > deadline or ask.stopped
+					if input.open_downloads == true then
+						openApp("youtube", {kind = "downloads"})
+					end
+					local named = "“" .. (title or id) .. "”"
+					if item and item.state == "failed" then
+						error("Downloading " .. named .. " failed: " .. tostring(item.error or "the helper didn't say why"), 0)
+					elseif item and item.state == "done" then
+						return "Downloaded " .. named .. ". It's in the YouTube app's Downloads and plays from the PC.", "Downloaded " .. named
+					end
+					return "Started downloading " .. named .. (if item and tonumber(item.percent) then " (" .. math.floor(item.percent) .. "% so far)" else "")
+						.. "; it carries on by itself and shows in the YouTube app's Downloads when it's done.", "Downloading " .. named
+				elseif name == "run_terminal" then
+					local code = tostring(input.code or ""):match("^%s*(.-)%s*$")
+					if code == "" then
+						error("Give the code to run", 0)
+					end
+					if utf8.len(code) == nil or #code > 4000 then
+						error("Keep the code to under 4,000 characters of text", 0)
+					end
+					-- (never the user's keys, whatever the user allows)
+					local lowered = code:lower()
+					for _, secret in ipairs({"claude_api_key", "github_token", "groq_key", "roblosecurity", "lyricsync"}) do
+						if lowered:find(secret, 1, true) then
+							error("That code touches the user's keys, which are off limits.", 0)
+						end
+					end
+					local reason = tostring(input.reason or ""):match("^%s*(.-)%s*$"):gsub("[%.%s]+$", "")
+					if reason == "" then
+						reason = "do what you asked"
+					end
+					-- A permission prompt like macOS's: Terminal's icon with Ask's
+					-- orb on it, what will run, and Don't Allow / Allow. Return can't
+					-- allow it; only a click can. (It sits under Spotlight, so
+					-- Spotlight gets out of the way.)
+					closeSpotlight()
+					local allowed = showAlert({
+						icon = function(panel)
+							local holder = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(60, 56), LayoutOrder = 1, Parent = panel})
+							for _, app in ipairs(MAC_APPS) do
+								if app.id == "terminal" then
+									macAppTile(holder, app, 52)
+								end
+							end
+							local orb = ask.orb(holder, 26)
+							orb.AnchorPoint = Vector2.new(1, 1)
+							orb.Position = UDim2.fromScale(1, 1)
+						end,
+						width = 320, noReturn = true,
+						title = "“Ask” would like to run code in Terminal.",
+						message = "Claude wants to run this to " .. reason .. ".",
+						code = code,
+						note = "Code in Terminal can do anything this executor can, like changing files in the workspace or acting in the game. Only allow code you understand.",
+						cancel = "Don't Allow", confirm = "Allow",
+					})
+					if not allowed then
+						return "The user didn't allow it, so nothing ran.", "Terminal: not allowed"
+					end
+					ask.status = "Running in Terminal…"
+					if ask.onChange then
+						task.spawn(ask.onChange)
+					end
+					openApp("terminal")
+					local win = nil
+					for i = #windows, 1, -1 do
+						local candidate = windows[i]
+						if candidate.app == "terminal" and not candidate.closed and candidate.terminal then
+							win = candidate
+							break
+						end
+					end
+					if not win then
+						error("Terminal didn't open", 0)
+					end
+					if win.minimized then
+						win.restore()
+					else
+						focusWindow(win)
+					end
+					ask.workOn(win)
+					local printed, finished = win.terminal.run(code, 15)
+					if #printed > 8000 then
+						printed = printed:sub(1, 8000) .. "\n[…cut off here]"
+					end
+					printed = if printed == "" then "(it printed nothing)" else printed
+					if not finished then
+						return "It's still running in Terminal (it didn't finish within 15 seconds). What it printed so far:\n" .. printed, "Running in Terminal"
+					end
+					return "It ran. Terminal printed:\n" .. printed, "Ran it in Terminal"
 				elseif name == "lyric_studio" then
 					local action = tostring(input.action)
 					local win = lyricsWindow()
@@ -21847,6 +22110,9 @@ In "notes", say in one or two short sentences what you changed.]]
 				end
 			end
 
+			-- (one tool, run as Claude's turn would: for the dev hooks)
+			ask.runTool = runTool
+
 			-- Ask's sounds: one when a question is sent, one when Claude starts
 			-- working on it (with tools), one when the answer comes. Each cuts
 			-- the one before short.
@@ -22085,6 +22351,11 @@ In "notes", say in one or two short sentences what you changed.]]
 		isAlive = function()
 			return alive
 		end,
+		-- the alert that's up, if any: {title, answer(yes)} (what its buttons do)
+		alert = function()
+			return currentAlert
+		end,
+		showAlert = showAlert,
 		spotlight = {
 			open = function()
 				openSpotlight()
