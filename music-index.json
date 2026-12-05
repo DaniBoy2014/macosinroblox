@@ -1,7 +1,7 @@
 {
  "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
- "version": "e80a9ecd6c9e425827228a793f2a54099d696d78",
- "commit": "6715385a547d4d38f0bad562e4826d812567ec83",
+ "version": "b89889a9a3966d7d8f4e9f1897b1a9bb6fd6c497",
+ "commit": "57c011957ab01071301654f0f0fc7821d52f3694",
  "files": [
   {
    "path": "dance/Carl Dance.lyrics.json",
@@ -139,9 +139,24 @@
    "size": 6075885
   },
   {
+   "path": "electronic/Chicken Nugget Dreamland cover-427545.png",
+   "sha": "19fbe23dd0681aa5390c0aa19b9d56bc370d75c6",
+   "size": 787072
+  },
+  {
+   "path": "electronic/Chicken Nugget Dreamland.lyrics.json",
+   "sha": "df7aac8d94d3049c01e69b27e7f44b86a3278fa6",
+   "size": 4476
+  },
+  {
+   "path": "electronic/Chicken Nugget Dreamland.sound",
+   "sha": "7bfe034f9e2bc0cff05af8b8e1dc17e3712aafe4",
+   "size": 24
+  },
+  {
    "path": "electronic/info.json",
-   "sha": "9b2bcea10fabacb7f062958358fa90c8416d6508",
-   "size": 481
+   "sha": "36d58e17eaabda94d5faa3867141e142ce775ede",
+   "size": 661
   },
   {
    "path": "electronic/Parry Gripp - Last Train to Awesome Town cover-12cb34.png",
