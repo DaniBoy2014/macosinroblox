@@ -227,9 +227,10 @@ survive the round trip byte for byte.
 ## Groq API engine (fast path)
 
 Put a Groq API key in `%USERPROFILE%\.lyricsync\groq_key.txt` (or set `GROQ_API_KEY`)
-and every sync automatically uses Groq's hosted `whisper-large-v3-turbo` - a full
-song transcribes in under a second instead of minutes, word timestamps included,
-for ~$0.002 per song (free tier works too). `--engine local` forces the local GPU,
+and every sync automatically uses Groq's hosted `whisper-large-v3` - a full
+song transcribes in seconds instead of minutes, word timestamps included,
+for under a cent per song (free tier works too). (Not the turbo model: on some
+songs it times the words on a 2-second grid, seconds early.) `--engine local` forces the local GPU,
 `--engine groq` errors instead of falling back. Any API failure falls back to the
 local engine automatically. Separated vocal stems over the 24MB upload cap are
 swapped for the original compressed file. `doctor` shows whether a key was found.

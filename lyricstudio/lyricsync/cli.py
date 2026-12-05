@@ -708,7 +708,7 @@ def _cached_words(source: Path, original: Path, backend: Backend, args, duration
         groq_key = "-".join([
             original.stem[:40],
             audioutil.fingerprint(original),
-            "groq-large-v3-turbo",
+            "groq-large-v3",
             "sep" if source != original else "raw",
             args.language or "auto",
         ])
@@ -723,7 +723,7 @@ def _cached_words(source: Path, original: Path, backend: Backend, args, duration
             except Exception:
                 pass
         try:
-            log("  engine    Groq API (whisper-large-v3-turbo)")
+            log("  engine    Groq API (whisper-large-v3)")
             started = __import__("time").monotonic()
             words, meta = groqapi.transcribe_groq(
                 source,

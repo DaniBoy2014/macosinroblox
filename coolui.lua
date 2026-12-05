@@ -11620,7 +11620,9 @@ local function createMacDesktop(session)
 				local function field(fieldName, value)
 					table.insert(parts, "--" .. boundary .. "\r\nContent-Disposition: form-data; name=\"" .. fieldName .. "\"\r\n\r\n" .. value .. "\r\n")
 				end
-				field("model", "whisper-large-v3-turbo")
+				-- (the full model: on some songs the turbo one times its words on a
+				-- 2-second grid, seconds early, crammed at each step's end)
+				field("model", "whisper-large-v3")
 				field("response_format", "verbose_json")
 				field("timestamp_granularities[]", "word")
 				field("timestamp_granularities[]", "segment")
@@ -11694,10 +11696,15 @@ local function createMacDesktop(session)
 					return sure >= -1 and not (quiet > 0.6 and sure < -0.6) and not sparse and said ~= "" and not NOT_SUNG[said]
 				end
 				local words = {}
+				local latest = -math.huge
 				for _, word in ipairs(heard) do
 					local text = tostring(word.word or ""):match("^%s*(.-)%s*$")
 					local start, finish = tonumber(word.start), tonumber(word["end"])
 					if text ~= "" and text:match("[%w\128-\255]") and start and finish and (not vet or believable((start + finish) / 2)) then
+						-- (Groq's order is right but its times sometimes step back: a word
+						-- never starts before the one before it, or lines would go backwards)
+						start = math.max(start, latest)
+						latest = start
 						table.insert(words, {text = text, start = start + offset, finish = math.max(finish, start) + offset})
 					end
 				end

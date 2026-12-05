@@ -1,6 +1,6 @@
 """Groq-hosted Whisper: the same word timestamps, seconds instead of minutes.
 
-Uses whisper-large-v3-turbo through Groq's OpenAI-compatible audio endpoint.
+Uses whisper-large-v3 through Groq's OpenAI-compatible audio endpoint.
 The key comes from the GROQ_API_KEY environment variable, `~/.lyricsync/groq_key.txt`
 (outside the repo, the safe place), or a `.groq_key.txt` next to the project
 (git-ignored). No key = the local engine is used.
@@ -20,7 +20,7 @@ from typing import Any
 from .transcribe import Word, _SYMBOLS_ONLY, _covered_seconds, _dedupe, uncovered_spans
 
 API_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
-MODEL = "whisper-large-v3-turbo"
+MODEL = "whisper-large-v3"  # (the turbo model times some songs on a 2-second grid, seconds early)
 KEY_FILES = (
     Path.home() / ".lyricsync" / "groq_key.txt",
     Path(__file__).resolve().parent.parent / ".groq_key.txt",
