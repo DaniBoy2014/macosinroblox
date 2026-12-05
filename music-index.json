@@ -1,7 +1,7 @@
 {
  "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
- "version": "5688f3603e959154aaadf7944cb83cbc217863d6",
- "commit": "d4f5ca9bf02016f0c03219287b5168e2fd84aff9",
+ "version": "12bbaec52d09f2c6e829f17b7a8a75095d37a5c4",
+ "commit": "b7ec99ac9dc5d6f36abe4d7080dc01ce4954ec5d",
  "files": [
   {
    "path": "dance/Carl Dance.lyrics.json",
@@ -19,6 +19,21 @@
    "size": 95935
   },
   {
+   "path": "dance/Creeper Aw Man cover-ae416d.png",
+   "sha": "83e82cb32966348ae5e94208784b1396d20342bc",
+   "size": 212617
+  },
+  {
+   "path": "dance/Creeper Aw Man.lyrics.json",
+   "sha": "3ec840545f58863b55f0f9ebcd46a67a6966910d",
+   "size": 9590
+  },
+  {
+   "path": "dance/Creeper Aw Man.sound",
+   "sha": "ecf2850027ac290a7c3160fac66099406d15a7ad",
+   "size": 28
+  },
+  {
    "path": "dance/Farex Pull My Pearl.lyrics.json",
    "sha": "eb1dd214c74996437f2bfc9efbdc20e3a702cadd",
    "size": 3941
@@ -30,8 +45,8 @@
   },
   {
    "path": "dance/info.json",
-   "sha": "326c442699df90ecc4fa4b9d2a1add4ee21daf97",
-   "size": 597
+   "sha": "60e5c2c7988cab231f29f940878c644fdd441841",
+   "size": 753
   },
   {
    "path": "dance/Laundry Mine. cover-707482.png",
