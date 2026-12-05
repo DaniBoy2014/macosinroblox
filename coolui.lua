@@ -84,6 +84,44 @@ end
 -- name is different. Each download falls back to its old source if the
 -- repo doesn't have the file yet.
 -- ==========================================
+-- Real's getcustomasset fails ("Failed to publish asset file") for any
+-- path of 47 characters or more (seen Dec 2026), which hits long song names
+-- and their covers. Such a file is loaded from a short copy instead, in
+-- coolui_assets/s, named from its path and size.
+local MAC_SHORT_FOLDER = "coolui_assets/s"
+local function macCustomAsset(path)
+	local ok, asset = pcall(getcustomasset, path)
+	if ok then
+		return asset
+	end
+	local data = isfile(path) and readfile(path) or nil
+	if #path < 40 or type(data) ~= "string" then
+		error(asset, 0)
+	end
+	local hash = 5381
+	local key = path .. "|" .. #data
+	for i = 1, #key do
+		hash = (hash * 33 + string.byte(key, i)) % 4294967296
+	end
+	local short = string.format("%s/%08x.%s", MAC_SHORT_FOLDER, hash, (path:match("%.(%w+)$") or "bin"):lower())
+	if not isfile(short) then
+		if not isfolder("coolui_assets") then
+			makefolder("coolui_assets")
+		end
+		if not isfolder(MAC_SHORT_FOLDER) then
+			makefolder(MAC_SHORT_FOLDER)
+		end
+		writefile(short, data)
+	end
+	return getcustomasset(short)
+end
+-- (the copies are made again as needed, so each start begins with none)
+pcall(function()
+	if isfolder(MAC_SHORT_FOLDER) then
+		delfolder(MAC_SHORT_FOLDER)
+	end
+end)
+
 local ASSET_REPO = "DaniBoy2014/macosinroblox"
 local ASSET_BRANCH = "main"
 local ASSET_BASE_URL = "https://raw.githubusercontent.com/" .. ASSET_REPO .. "/" .. ASSET_BRANCH .. "/assets/"
@@ -134,7 +172,7 @@ local function getMusicAsset(fileName, force)
 		end
 		writefile(path, data)
 	end
-	return getcustomasset(path)
+	return macCustomAsset(path)
 end
 
 local function playMusic(fileName, volume, looped)
@@ -338,6 +376,42 @@ end
 pcall(function()
 	StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
 end)
+
+-- Roblox's own buttons in the top-left corner (its menu, chat and voice):
+-- System Settings > Roblox can hide them while macOS is up. Only the buttons
+-- go: Esc, / and Roblox's other keys keep working, so Esc still opens
+-- Roblox's menu (Leave, Respawn) even if macOS breaks. They come back when
+-- the setting is turned off, while macOS sleeps and when it shuts down.
+local macTopBar = {hidden = false, watch = nil}
+function macTopBar.set(hidden)
+	macTopBar.hidden = hidden == true
+	if macTopBar.watch then
+		macTopBar.watch:Disconnect()
+		macTopBar.watch = nil
+	end
+	local ok = pcall(function()
+		local app = game:GetService("CoreGui"):FindFirstChild("TopBarApp")
+		local topBar = app and app:FindFirstChild("TopBarApp")
+		if not (topBar and topBar:IsA("LayerCollector")) then
+			error("no top bar")
+		end
+		topBar.Enabled = not macTopBar.hidden
+		if macTopBar.hidden then
+			-- (Roblox turns it back on now and then)
+			macTopBar.watch = topBar:GetPropertyChangedSignal("Enabled"):Connect(function()
+				if macTopBar.hidden and topBar.Enabled then
+					topBar.Enabled = false
+				end
+			end)
+		end
+	end)
+	if not ok then
+		-- An older top bar: Roblox's own switch for it (Esc still works)
+		pcall(function()
+			StarterGui:SetCore("TopbarEnabled", not macTopBar.hidden)
+		end)
+	end
+end
 
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Parent = player:WaitForChild("PlayerGui")
@@ -1583,6 +1657,8 @@ end
 --   startupScreen  show the startup screen on Load macOS (System Settings > General)
 --   booted         macOS has started before (the first start always shows it)
 --   reopen         windows to reopen after Shut Down, when that was ticked
+--   youtubeQuality the YouTube app's picture: "auto", or its short side in
+--                  pixels (270, 360, 432 or 576)
 local MAC_SETTINGS_FILE = "coolui_assets/settings.json"
 local macSettings = {}
 pcall(function()
@@ -1637,11 +1713,90 @@ local function macFont(weight)
 	return Font.new(MACOS_FONT, weight)
 end
 
+-- ---------- The PC helper (macos_helper.py) ----------
+-- Roblox can't see the PC it runs on. With the helper running there, macOS
+-- shows the PC's real battery and network, Safari works and YouTube plays.
+-- Its status is asked for every few seconds while the desktop is up (every
+-- 15 while nothing answers). onChange(fn) runs fn when it changes.
+local MAC_HELPER_URL = "http://127.0.0.1:8765/"
+local MAC_HELPER_FILE = "https://raw.githubusercontent.com/DaniBoy2014/macosinroblox/main/macos_helper.py"
+local macHelper = {status = nil, listeners = {}, generation = 0, seen = nil}
+function macHelper.request(path, method, body)
+	local send = (syn and syn.request) or http_request or request or (http and http.request)
+	if not send then
+		return nil
+	end
+	local ok, response = pcall(send, {Url = MAC_HELPER_URL .. path, Method = method or "GET", Body = body})
+	if ok and type(response) == "table" and tonumber(response.StatusCode) and tonumber(response.StatusCode) > 0 then
+		return response
+	end
+	return nil
+end
+-- The helper's JSON answer, or nil and its response (nil when it isn't running)
+function macHelper.json(path)
+	local response = macHelper.request(path)
+	if not response or tonumber(response.StatusCode) ~= 200 then
+		return nil, response
+	end
+	local ok, data = pcall(function()
+		return game:GetService("HttpService"):JSONDecode(response.Body or "")
+	end)
+	return if ok and type(data) == "table" then data else nil, response
+end
+function macHelper.onChange(fn)
+	table.insert(macHelper.listeners, fn)
+	return function()
+		local i = table.find(macHelper.listeners, fn)
+		if i then
+			table.remove(macHelper.listeners, i)
+		end
+	end
+end
+function macHelper.start()
+	if macHelper.running then
+		return
+	end
+	macHelper.running = true
+	macHelper.generation += 1
+	local generation = macHelper.generation
+	task.spawn(function()
+		local last = nil
+		while macHelper.generation == generation do
+			local data = macHelper.json("status")
+			local fingerprint = if data then game:GetService("HttpService"):JSONEncode(data) else ""
+			macHelper.status = data
+			macHelper.seen = data ~= nil
+			if fingerprint ~= last and macHelper.generation == generation then
+				last = fingerprint
+				for _, fn in ipairs(table.clone(macHelper.listeners)) do
+					task.spawn(fn)
+				end
+			end
+			task.wait(if data then 5 else 15)
+		end
+	end)
+end
+function macHelper.stop()
+	macHelper.running = false
+	macHelper.generation += 1
+end
+-- The PC's battery: a table ({percent, charging, plugged, minutes_left,
+-- saver}), false when the PC has none (a desktop) or nil when it's unknown
+-- (no helper)
+function macHelper.battery()
+	local status = macHelper.status
+	if not status then
+		return nil
+	end
+	return if type(status.battery) == "table" then status.battery else false
+end
+
 -- ---------- Wi-Fi and battery status ----------
--- Roblox can't see the computer's real network or battery. The "Wi-Fi
--- network" is the game you're in, its signal bars follow your ping to the
--- server, and the battery shows as unknown. The Wi-Fi switch is just for
--- show: with it off you're "on Ethernet", since the game is still connected.
+-- Without the helper, Roblox can't see the computer's real network or
+-- battery. The "Wi-Fi network" is then the game you're in, its signal bars
+-- follow your ping to the server, and the battery shows as unknown. The
+-- Wi-Fi switch is just for show: with it off you're "on Ethernet", since the
+-- game is still connected. With the helper, both are the PC's own.
 local macNetwork = {wifiOn = true, gameName = nil, listeners = {}}
 task.spawn(function()
 	local ok, info = pcall(function()
@@ -1671,7 +1826,30 @@ local function macReadNetwork()
 	if ping then
 		bars = if ping <= 120 then 3 elseif ping <= 250 then 2 elseif ping <= 500 then 1 else 0
 	end
+	-- The PC's own network, from the helper (name = the Wi-Fi network's name)
+	local real = macHelper.status and macHelper.status.network
+	if type(real) == "table" then
+		local wifi = if type(real.wifi) == "table" then real.wifi else nil
+		if wifi and wifi.connected then
+			local signal = tonumber(wifi.signal)
+			return {
+				wifiOn = true, connected = true, ping = ping, real = true, name = tostring(wifi.ssid or "Wi-Fi"), signal = signal,
+				bars = if not signal then 3 elseif signal >= 70 then 3 elseif signal >= 45 then 2 elseif signal >= 20 then 1 else 0,
+			}
+		end
+		return {wifiOn = real.wifi_on == true and not real.ethernet, connected = real.ethernet == true, ethernet = real.ethernet == true,
+			ping = ping, real = true, bars = 3, name = if real.ethernet then "Ethernet" else "Not Connected"}
+	end
 	return {wifiOn = macNetwork.wifiOn, connected = connected, ping = ping, bars = bars}
+end
+
+-- What a network menu calls the network: the Wi-Fi network's name, the game
+-- (pretend Wi-Fi) or Ethernet
+local function macNetworkName(state)
+	if state.real then
+		return state.name
+	end
+	return if state.wifiOn then (macNetwork.gameName or "Roblox") else "Ethernet"
 end
 
 local function macWifiIcon(state)
@@ -1718,7 +1896,8 @@ local function macWifiGlyph(holder, color)
 	front.Parent = holder
 	local glyph = {}
 	function glyph.set(state, showEthernet)
-		local ethernet = showEthernet and not state.wifiOn and state.connected
+		-- (the PC's own Ethernet always shows as Ethernet; the pretend one only in menus)
+		local ethernet = state.ethernet == true or (showEthernet and not state.wifiOn and state.connected)
 		front.Image = if ethernet then MACOS_ICONS.ethernet else macWifiIcon(state)
 		back.Visible = not ethernet and state.wifiOn and state.connected and state.bars < 3
 	end
@@ -1728,6 +1907,91 @@ local function macWifiGlyph(holder, color)
 	end
 	glyph.set(macReadNetwork())
 	return glyph
+end
+
+-- The battery icon, filling `holder` (about twice as wide as it's tall): an
+-- outline filled as far as the PC's battery is charged (red when it's low),
+-- or a charging battery while it charges. set(battery) takes
+-- macHelper.battery(): nil (no helper) shows the "unknown" battery.
+local function macBatteryGlyph(holder, color)
+	local function icon(image)
+		local label = Instance.new("ImageLabel")
+		label.BackgroundTransparency = 1
+		label.AnchorPoint = Vector2.new(0.5, 0.5)
+		label.Position = UDim2.fromScale(0.5, 0.5)
+		label.Size = UDim2.fromScale(1.6, 1.6)
+		label.SizeConstraint = Enum.SizeConstraint.RelativeYY
+		label.Image = image
+		label.ImageColor3 = color
+		label.Parent = holder
+		return label
+	end
+	local unknown = icon(MACOS_ICONS.batteryUnknown)
+	local charging = icon("rbxassetid://10709774068") -- Lucide "battery-charging"
+	local body = Instance.new("Frame")
+	body.BackgroundTransparency = 1
+	body.AnchorPoint = Vector2.new(0.5, 0.5)
+	body.Position = UDim2.fromScale(0.46, 0.5)
+	body.Size = UDim2.new(0.86, 0, 0.84, 0)
+	body.Parent = holder
+	local bodyCorner = Instance.new("UICorner")
+	bodyCorner.CornerRadius = UDim.new(0.3, 0)
+	bodyCorner.Parent = body
+	local rim = Instance.new("UIStroke")
+	rim.Color = color
+	rim.Transparency = 0.45
+	rim.Thickness = 1
+	rim.Parent = body
+	local fill = Instance.new("Frame")
+	fill.BorderSizePixel = 0
+	fill.AnchorPoint = Vector2.new(0, 0.5)
+	fill.Position = UDim2.new(0, 2, 0.5, 0)
+	fill.BackgroundColor3 = color
+	fill.Parent = body
+	local fillCorner = Instance.new("UICorner")
+	fillCorner.CornerRadius = UDim.new(0.25, 0)
+	fillCorner.Parent = fill
+	local nub = Instance.new("Frame")
+	nub.BorderSizePixel = 0
+	nub.AnchorPoint = Vector2.new(0, 0.5)
+	nub.Position = UDim2.new(1, 1, 0.5, 0)
+	nub.Size = UDim2.new(0, 2, 0.36, 0)
+	nub.BackgroundColor3 = color
+	nub.BackgroundTransparency = 0.45
+	nub.Parent = body
+	local glyph = {}
+	local shown = nil
+	function glyph.set(battery)
+		shown = battery
+		local known = type(battery) == "table"
+		unknown.Visible = battery == nil
+		charging.Visible = known and battery.charging == true
+		body.Visible = known and battery.charging ~= true
+		if known then
+			local f = math.clamp(tonumber(battery.percent) or 0, 0, 100) / 100
+			fill.Size = UDim2.new(f, -4 * f, 1, -4)
+			fill.BackgroundColor3 = if f <= 0.2 and not battery.plugged then Color3.fromRGB(255, 69, 58)
+				elseif battery.saver then Color3.fromRGB(255, 204, 0)
+				else color
+		end
+	end
+	function glyph.setColor(value)
+		color = value
+		unknown.ImageColor3, charging.ImageColor3, rim.Color, nub.BackgroundColor3 = value, value, value, value
+		glyph.set(shown)
+	end
+	glyph.set(macHelper.battery())
+	return glyph
+end
+
+-- "87%, charging" and the like, for menus
+local function macBatteryText(battery)
+	if battery == nil then
+		return "Unknown"
+	elseif battery == false then
+		return "No battery"
+	end
+	return math.floor(tonumber(battery.percent) or 0) .. "%"
 end
 
 
@@ -1827,7 +2091,7 @@ local function getMacGlowAsset()
 		ensureMacFolder()
 		writefile(path, makeGlowPng(128))
 	end
-	return getcustomasset(path)
+	return macCustomAsset(path)
 end
 
 -- A smooth white disc with a slightly darker rim (tinted to each traffic
@@ -1867,7 +2131,7 @@ local function getMacDiscAsset()
 		ensureMacFolder()
 		writefile(path, macMakePng(size, size, 4, table.concat(rows))) -- 4 = gray + alpha
 	end
-	macDiscId = getcustomasset(path)
+	macDiscId = macCustomAsset(path)
 	return macDiscId
 end
 
@@ -1888,24 +2152,28 @@ local function getMacWallpaperAsset(force)
 		writefile(path, data)
 		writefile(urlPath, MACOS_WALLPAPER_URL)
 	end
-	return getcustomasset(path)
+	return macCustomAsset(path)
 end
 
 -- System sounds, from the asset repo (assets/sounds/): the startup chime
--- plays on the startup screen, the log-in sound when you unlock the desktop.
--- Saved next to the other assets, so Music doesn't list them as songs.
-local macSounds = {startup = "startup_chime.wav", login = "volume_mount.wav"}
+-- plays on the startup screen, the log-in sound when you unlock the desktop,
+-- and the boop with every notification banner. Saved next to the other
+-- assets, so Music doesn't list them as songs.
+local macSounds = {startup = "startup_chime.wav", login = "volume_mount.wav", notify = "boop.mp3"}
 function macSounds.get(fileName, force)
 	local path = MACOS_FOLDER .. "/sound_" .. fileName
 	if force or not isfile(path) then
-		local data = downloadAsset({ASSET_BASE_URL .. "sounds/" .. fileName}, 4096)
-		if data:sub(1, 4) ~= "RIFF" then
+		-- (the boop is tiny, under GitHub's 404-page size that downloadAsset skips by default)
+		local data = downloadAsset({ASSET_BASE_URL .. "sounds/" .. fileName}, 1000)
+		local mp3 = fileName:lower():match("%.mp3$") ~= nil
+		local good = if mp3 then data:sub(1, 3) == "ID3" or data:byte(1) == 255 else data:sub(1, 4) == "RIFF"
+		if not good then
 			error(fileName .. " download looks broken (" .. #data .. " bytes)")
 		end
 		ensureMacFolder()
 		writefile(path, data)
 	end
-	return getcustomasset(path)
+	return macCustomAsset(path)
 end
 -- Plays one without waiting (downloading it first if it isn't saved yet)
 function macSounds.play(fileName, volume)
@@ -2450,7 +2718,7 @@ local function bakeMacGlassRim(name, w, h, opts)
 		ensureMacFolder()
 		writefile(path, macMakePng(w, h, 4, table.concat(rows))) -- 4 = gray + alpha
 	end
-	return getcustomasset(path)
+	return macCustomAsset(path)
 end
 
 -- Renders glass for a rect of a width x height wallpaper and returns an asset
@@ -2466,7 +2734,7 @@ local function bakeMacGlass(name, x0, y0, w, h, width, height, opts)
 		ensureMacFolder()
 		writefile(path, renderMacGlassPng(x0, y0, w, h, macSamplerFor(width, height), opts))
 	end
-	return getcustomasset(path)
+	return macCustomAsset(path)
 end
 
 -- Where the lock screen's password field sits on a width x height screen
@@ -2898,7 +3166,7 @@ local function bakeMacClockGlyph(placement, width, height)
 			glareConvergence = t.glareConvergence, glareOpposite = t.glareOpposite, glareAngle = t.glareAngle,
 		}))
 	end
-	return getcustomasset(path), x0, y0, field.w, field.h
+	return macCustomAsset(path), x0, y0, field.w, field.h
 end
 
 -- ---------- Lock screen ----------
@@ -3114,20 +3382,24 @@ local function showMacLockScreen(session, boot)
 	wifiHolder.LayoutOrder = 2
 	wifiHolder.Parent = statusBar
 	local wifiGlyph = macWifiGlyph(wifiHolder, Color3.new(1, 1, 1))
-	-- Roblox can't read the battery, so it's always the "unknown" battery
-	local battery = Instance.new("ImageLabel")
+	-- The PC's battery with the PC helper running (none on a desktop PC),
+	-- otherwise the "unknown" battery
+	local battery = Instance.new("Frame")
 	battery.BackgroundTransparency = 1
-	battery.Image = MACOS_ICONS.batteryUnknown
-	battery.ImageColor3 = Color3.new(1, 1, 1)
-	battery.Size = UDim2.fromScale(1.1, 1.1)
+	battery.Size = UDim2.fromScale(1.5, 0.62)
 	battery.SizeConstraint = Enum.SizeConstraint.RelativeYY
 	battery.LayoutOrder = 3
 	battery.Parent = statusBar
+	local batteryGlyph = macBatteryGlyph(battery, Color3.new(1, 1, 1))
+	macHelper.start()
 	task.spawn(function()
 		while alive do
 			task.wait(1)
 			if alive then
 				wifiGlyph.set(macReadNetwork())
+				local level = macHelper.battery()
+				batteryGlyph.set(level)
+				battery.Visible = level ~= false
 			end
 		end
 	end)
@@ -3591,6 +3863,17 @@ local MAC_DESKTOP_ICONS = {
 	info = "rbxassetid://10723415903",
 	wifi = MACOS_ICONS.wifi,
 	battery = "rbxassetid://10709774206", -- Lucide "battery-full" (the Battery settings icon)
+	compass = "rbxassetid://10709811445", -- Safari
+	globe = "rbxassetid://10723404337",
+	reload = "rbxassetid://10734940654", -- Lucide "rotate-cw"
+	folderPlus = "rbxassetid://10723386531",
+	filePlus = "rbxassetid://10723365877",
+	copy = "rbxassetid://10709812159",
+	pencil = "rbxassetid://10734919691",
+	putBack = "rbxassetid://10709813185", -- Lucide "corner-up-left"
+	eyeOff = "rbxassetid://10723346871",
+	hash = "rbxassetid://10723405975",
+	link = "rbxassetid://10723426722",
 }
 
 -- Light and Dark appearance (System Settings > Appearance). Switching walks
@@ -3690,7 +3973,7 @@ do
 		macMadeImages.remember(path, make)
 		local ok, id = pcall(function()
 			make()
-			return getcustomasset(path)
+			return macCustomAsset(path)
 		end)
 		return if ok then id else MAC_DESKTOP_ICONS.apple
 	end
@@ -3730,6 +4013,7 @@ local MAC_APPS = {
 	{id = "music", name = "Music", icon = MAC_DESKTOP_ICONS.music, top = Color3.fromRGB(255, 110, 132), bottom = Color3.fromRGB(236, 34, 76)},
 	{id = "lyrics", name = "Lyric Studio", icon = MAC_DESKTOP_ICONS.fileText, top = Color3.fromRGB(196, 132, 255), bottom = Color3.fromRGB(122, 60, 226)},
 	{id = "youtube", name = "YouTube", icon = MAC_DESKTOP_ICONS.play, top = Color3.fromRGB(255, 78, 78), bottom = Color3.fromRGB(214, 0, 24)},
+	{id = "safari", name = "Safari", icon = MAC_DESKTOP_ICONS.compass, top = Color3.fromRGB(90, 200, 255), bottom = Color3.fromRGB(0, 112, 230)},
 	{id = "timer", name = "Timer", icon = MAC_DESKTOP_ICONS.timer, top = Color3.fromRGB(255, 184, 72), bottom = Color3.fromRGB(255, 122, 0)},
 	{id = "terminal", name = "Terminal", icon = MAC_DESKTOP_ICONS.terminal, top = Color3.fromRGB(76, 76, 82), bottom = Color3.fromRGB(26, 26, 30)},
 	{id = "settings", name = "System Settings", icon = MAC_DESKTOP_ICONS.settings, top = Color3.fromRGB(178, 180, 188), bottom = Color3.fromRGB(110, 112, 122)},
@@ -4432,6 +4716,8 @@ local function macFileKind(name, isFolder)
 		return ext:upper() .. " image", MAC_DESKTOP_ICONS.fileImage
 	elseif MAC_AUDIO_EXTENSIONS[ext] then
 		return ext:upper() .. " audio", MAC_DESKTOP_ICONS.fileAudio
+	elseif ext == "sound" then
+		return "Roblox sound", MAC_DESKTOP_ICONS.fileAudio
 	elseif ext == "lua" or ext == "luau" then
 		return "Luau script", MAC_DESKTOP_ICONS.fileCode
 	elseif ext == "ttf" or ext == "otf" then
@@ -4457,6 +4743,264 @@ local function macListFolder(path)
 		return a.name:lower() < b.name:lower()
 	end)
 	return entries
+end
+
+-- A song in Music can be a Roblox sound instead of a file: a "<name>.sound"
+-- file holding its id (like rbxassetid://1837849285). Returns the id, or nil.
+local function macSoundId(path)
+	local ok, data = pcall(readfile, path)
+	local id = ok and type(data) == "string" and data:match("(%d+)") or nil
+	return if id and #id >= 3 then id else nil
+end
+-- The SoundId a song plays from: its Roblox sound, or its file
+local function macSongAsset(song)
+	if song.sound then
+		return song.sound
+	end
+	return macCustomAsset(song.path)
+end
+
+-- ---------- Files: new folders and text files, renaming, the Trash ----------
+-- Finder and the desktop work on the executor's workspace folder. The
+-- desktop shows the "Desktop" folder in it. Moving to the Trash moves an item
+-- into coolui_assets/Trash and remembers where it came from (.trash.json),
+-- so it can be put back; Empty Trash deletes it for good. The executor can't
+-- rename, so renaming and moving copy and then delete.
+local MAC_DESKTOP_FOLDER = "Desktop"
+local MAC_TRASH_FOLDER = MACOS_FOLDER .. "/Trash"
+local MAC_TRASH_INDEX = MAC_TRASH_FOLDER .. "/.trash.json"
+local macFiles = {listeners = {}}
+
+function macFiles.isFile(path)
+	local ok, yes = pcall(isfile, path)
+	return ok and yes == true
+end
+function macFiles.isFolder(path)
+	local ok, yes = pcall(isfolder, path)
+	return ok and yes == true
+end
+function macFiles.exists(path)
+	return macFiles.isFile(path) or macFiles.isFolder(path)
+end
+function macFiles.parent(path)
+	return path:match("^(.*)/[^/]+$") or ""
+end
+function macFiles.name(path)
+	return path:match("([^/]+)$") or path
+end
+function macFiles.join(folder, name)
+	return if folder == "" then name else folder .. "/" .. name
+end
+-- What's in a folder, without hidden files (names starting with a dot)
+function macFiles.list(folder)
+	local entries = {}
+	for _, entry in ipairs(macListFolder(folder)) do
+		if entry.name:sub(1, 1) ~= "." then
+			table.insert(entries, entry)
+		end
+	end
+	return entries
+end
+-- A name that isn't taken in `folder`: "untitled folder", "untitled folder 2"…
+function macFiles.freeName(folder, base, extension)
+	local suffix = if extension and extension ~= "" then "." .. extension else ""
+	local name = base .. suffix
+	local n = 2
+	while macFiles.exists(macFiles.join(folder, name)) do
+		name = base .. " " .. n .. suffix
+		n += 1
+	end
+	return name
+end
+-- nil if `name` can be a file name, else why not
+function macFiles.badName(name)
+	if name == "" or name:match("^%s*$") then
+		return "A name can't be empty."
+	elseif name == "." or name == ".." or name:sub(1, 1) == "." then
+		return "Names starting with a dot are hidden, so pick another."
+	elseif name:find('[/\\:%*%?"<>|]') then
+		return 'A name can\'t have / \\ : * ? " < > or | in it.'
+	elseif #name > 120 then
+		return "That name is too long."
+	end
+	return nil
+end
+function macFiles.changed()
+	for _, fn in ipairs(table.clone(macFiles.listeners)) do
+		task.spawn(fn)
+	end
+end
+function macFiles.onChange(fn)
+	table.insert(macFiles.listeners, fn)
+	return function()
+		local i = table.find(macFiles.listeners, fn)
+		if i then
+			table.remove(macFiles.listeners, i)
+		end
+	end
+end
+-- Copies a file or a whole folder
+function macFiles.copy(from, to)
+	if macFiles.isFolder(from) then
+		makefolder(to)
+		for _, entry in ipairs(macListFolder(from)) do
+			macFiles.copy(entry.path, macFiles.join(to, entry.name))
+		end
+	else
+		writefile(to, readfile(from))
+	end
+end
+function macFiles.remove(path)
+	if macFiles.isFolder(path) then
+		delfolder(path)
+	elseif macFiles.isFile(path) then
+		delfile(path)
+	end
+end
+-- Moves (or renames) a file or folder; returns its new path, or nil and why
+function macFiles.move(from, to)
+	if from == to then
+		return to
+	elseif to:sub(1, #from + 1) == from .. "/" then
+		return nil, "A folder can't go inside itself."
+	elseif macFiles.exists(to) then
+		return nil, "There's already something called “" .. macFiles.name(to) .. "” there."
+	end
+	local ok, problem = pcall(function()
+		macFiles.copy(from, to)
+		macFiles.remove(from)
+	end)
+	if not ok then
+		pcall(macFiles.remove, to)
+		return nil, "It couldn't be moved: " .. tostring(problem)
+	end
+	macFiles.changed()
+	return to
+end
+function macFiles.rename(path, name)
+	name = name:match("^%s*(.-)%s*$")
+	local problem = macFiles.badName(name)
+	if problem then
+		return nil, problem
+	end
+	local target = macFiles.join(macFiles.parent(path), name)
+	if target:lower() == path:lower() and target ~= path then
+		-- (only the case changes: through a temporary name)
+		local temp = path .. ".renaming"
+		local moved, why = macFiles.move(path, temp)
+		if not moved then
+			return nil, why
+		end
+		return macFiles.move(temp, target)
+	end
+	return macFiles.move(path, target)
+end
+function macFiles.newFolder(folder)
+	local path = macFiles.join(folder, macFiles.freeName(folder, "untitled folder"))
+	makefolder(path)
+	macFiles.changed()
+	return path
+end
+function macFiles.newTextFile(folder)
+	local path = macFiles.join(folder, macFiles.freeName(folder, "untitled", "txt"))
+	writefile(path, "")
+	macFiles.changed()
+	return path
+end
+function macFiles.duplicate(path)
+	local folder, name = macFiles.parent(path), macFiles.name(path)
+	local base, extension = name, nil
+	if macFiles.isFile(path) then
+		base, extension = name:match("^(.+)%.([^.]+)$")
+		base = base or name
+	end
+	local target = macFiles.join(folder, macFiles.freeName(folder, base .. " copy", extension))
+	local ok, problem = pcall(macFiles.copy, path, target)
+	if not ok then
+		return nil, "It couldn't be copied: " .. tostring(problem)
+	end
+	macFiles.changed()
+	return target
+end
+
+-- The Trash: {[name in the Trash] = where it came from}
+function macFiles.trashIndex()
+	local ok, index = pcall(function()
+		return game:GetService("HttpService"):JSONDecode(readfile(MAC_TRASH_INDEX))
+	end)
+	return if ok and type(index) == "table" then index else {}
+end
+local function saveTrashIndex(index)
+	pcall(function()
+		writefile(MAC_TRASH_INDEX, game:GetService("HttpService"):JSONEncode(index))
+	end)
+end
+function macFiles.inTrash(path)
+	return path:sub(1, #MAC_TRASH_FOLDER + 1) == MAC_TRASH_FOLDER .. "/"
+end
+function macFiles.trash(path)
+	if path == MAC_TRASH_FOLDER or MAC_TRASH_FOLDER:sub(1, #path + 1) == path .. "/" or path == MACOS_FOLDER then
+		return nil, "That folder holds the Trash (and macOS's own files), so it can't go in the Trash."
+	end
+	if not macFiles.isFolder(MAC_TRASH_FOLDER) then
+		pcall(function()
+			if not isfolder(MACOS_FOLDER) then
+				makefolder(MACOS_FOLDER)
+			end
+			makefolder(MAC_TRASH_FOLDER)
+		end)
+	end
+	local name = macFiles.name(path)
+	local base, extension = name, nil
+	if macFiles.isFile(path) then
+		base, extension = name:match("^(.+)%.([^.]+)$")
+		base = base or name
+	end
+	local inside = macFiles.freeName(MAC_TRASH_FOLDER, base, extension)
+	local moved, problem = macFiles.move(path, macFiles.join(MAC_TRASH_FOLDER, inside))
+	if not moved then
+		return nil, problem
+	end
+	local index = macFiles.trashIndex()
+	index[inside] = path
+	saveTrashIndex(index)
+	return moved
+end
+function macFiles.putBack(path)
+	local name = macFiles.name(path)
+	local index = macFiles.trashIndex()
+	local origin = index[name]
+	if type(origin) ~= "string" then
+		return nil, "macOS doesn't know where “" .. name .. "” came from. Drag it out in Finder instead."
+	end
+	local folder = macFiles.parent(origin)
+	if folder ~= "" and not macFiles.isFolder(folder) then
+		pcall(makefolder, folder)
+	end
+	if macFiles.exists(origin) then
+		origin = macFiles.join(folder, macFiles.freeName(folder, (macFiles.name(origin):gsub("%.[^.]+$", "")) .. " (put back)", macFiles.name(origin):match("%.([^.]+)$")))
+	end
+	local moved, problem = macFiles.move(path, origin)
+	if moved then
+		index[name] = nil
+		saveTrashIndex(index)
+	end
+	return moved, problem
+end
+function macFiles.trashCount()
+	local ok, entries = pcall(macFiles.list, MAC_TRASH_FOLDER)
+	return if ok then #entries else 0
+end
+-- Deletes for good what's in the Trash (or just `path`, one item in it)
+function macFiles.deleteForGood(path)
+	local index = macFiles.trashIndex()
+	local items = if path then {{path = path, name = macFiles.name(path)}} else (select(2, pcall(macFiles.list, MAC_TRASH_FOLDER)) or {})
+	for _, entry in ipairs(type(items) == "table" and items or {}) do
+		pcall(macFiles.remove, entry.path)
+		index[entry.name] = nil
+	end
+	saveTrashIndex(index)
+	macFiles.changed()
 end
 
 -- ---------- The music library on GitHub ----------
@@ -4804,7 +5348,7 @@ do
 					rawset(_G, "MastersPublicOff", if type(extras) == "table" and extras.PublicMusic == false then true else nil)
 				end)
 
-				local package = game:GetObjects(getcustomasset("Masters.rbxm"))[1]
+				local package = game:GetObjects(macCustomAsset("Masters.rbxm"))[1]
 				local storage = package and package:FindFirstChild("Masters(Storage)")
 				local ui = package and package:FindFirstChild("Masters")
 				if not (storage and ui) then
@@ -4903,7 +5447,7 @@ do
 					if n and n < 0 then
 						local song = macMasters.bridge().snapshot.songs[n]
 						local ok, asset = pcall(function()
-							return getcustomasset(song.path)
+							return macSongAsset(song)
 						end)
 						return if ok then asset else ""
 					end
@@ -5034,6 +5578,12 @@ do
 				logic = replace(logic, '"rbxassetid://" .. tostring(_G.CurrentSongId)', "_G.MastersSoundUri(_G.CurrentSongId)")
 				logic = replace(logic, "\nAudios.LoadAudios(AudiosLoaded)", '\nif not rawget(_G, "MastersPublicOff") then Audios.LoadAudios(AudiosLoaded) end')
 				logic = replace(logic, "ui.DescendantAdded:Connect(", "_G.MastersDescendantAdded(ui, ")
+				-- (Masters skips breaks of 5 s or less; Lyric Studio's Clean Up marks
+				-- instrumental breaks from 2 s)
+				logic = replace(logic, "if (LineData.TimeEnd - LineData.TimeStart) > 5 then", "if (LineData.TimeEnd - LineData.TimeStart) >= 2 then")
+				-- (Now Playing's background is told which song it's for, so the block
+				-- can lay the song's listening image over it)
+				logic = replace(logic, "NowPlayingBackground(Utilities.GetCoverForSong(SongId))", "NowPlayingBackground(Utilities.GetCoverForSong(SongId), SongId)")
 				-- (For You and Explore wait for the catalogue before drawing; a
 				-- Discovery rebuilt meanwhile has removed their old rows)
 				logic = replace(logic, "local ItemLoaded = Container.Content:FindFirstChild(Data.Id)", 'if not Container:FindFirstChild("Content") then break end local ItemLoaded = Container.Content:FindFirstChild(Data.Id)')
@@ -5461,6 +6011,103 @@ do
 				return table.unpack(result, 1, result.n)
 			end
 
+			-- Listening images (Lyric Studio's picture for behind the lyrics): Now
+			-- Playing's background while one of the Mac's songs with one plays and
+			-- Settings > Extras > Listening images is on. It sits inside the
+			-- Saturation group, so it brightens and dims with the music like
+			-- Masters' own background, under the moving grain.
+			local tweens = game:GetService("TweenService")
+			local listeningArt, listeningShade = nil, nil
+			local function listeningLayer()
+				if listeningArt and listeningArt.Parent then
+					return listeningArt
+				end
+				local nowPlaying = Interface:FindFirstChild("NowPlaying", true)
+				local util = nowPlaying and nowPlaying:FindFirstChild("Util")
+				local visual = util and util:FindFirstChild("Visual")
+				if not visual then
+					return nil
+				end
+				local holder = visual:FindFirstChild("Saturation") or visual
+				listeningArt = Instance.new("ImageLabel")
+				listeningArt.Name = "MacListening"
+				listeningArt.BackgroundTransparency = 1
+				listeningArt.Size = UDim2.fromScale(1, 1)
+				listeningArt.ScaleType = Enum.ScaleType.Crop
+				listeningArt.ImageTransparency = 1
+				listeningArt.ZIndex = if holder == visual then 12 else 1
+				listeningArt.Parent = holder
+				listeningShade = Instance.new("Frame")
+				listeningShade.Name = "MacListeningShade"
+				listeningShade.BackgroundColor3 = Color3.new(0, 0, 0)
+				listeningShade.BackgroundTransparency = 1
+				listeningShade.BorderSizePixel = 0
+				listeningShade.Size = UDim2.fromScale(1, 1)
+				listeningShade.ZIndex = listeningArt.ZIndex + 1
+				listeningShade.Parent = holder
+				return listeningArt
+			end
+			local function paintListening(songId)
+				local art = listeningLayer()
+				if not art then
+					return
+				end
+				local image = Bridge.listeningFor and Bridge.listeningFor(songId) or nil
+				if image then
+					art.Image = image
+				end
+				local fade = TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+				tweens:Create(art, fade, {ImageTransparency = if image then 0 else 1}):Play()
+				-- (none inside Saturation: its brightness already darkens it with the music)
+				tweens:Create(listeningShade, fade, {BackgroundTransparency = if image and not (listeningShade.Parent and listeningShade.Parent.Name == "Saturation") then 0.5 else 1}):Play()
+			end
+			Bridge.repaintListening = function()
+				task.spawn(paintListening, Bridge.nowPlayingId)
+			end
+			local originalNowPlayingBackground = NowPlayingBackground
+			NowPlayingBackground = function(imageId, songId, ...)
+				Bridge.nowPlayingId = songId
+				task.spawn(paintListening, songId)
+				return originalNowPlayingBackground(imageId, ...)
+			end
+			-- Settings > Extras > Listening images (a copy of the Glow switch; the
+			-- setting is macOS's, shared with Music's own lyrics)
+			local listeningSwitch = nil
+			if template then
+				local row = template:Clone()
+				row.Name = "MacListening"
+				for _, label in ipairs(row:GetDescendants()) do
+					if label:IsA("TextLabel") and label.Name == "Label" then
+						label.Text = "Listening images"
+					end
+				end
+				row.LayoutOrder = 51
+				row.Parent = extras
+				listeningSwitch = row:FindFirstChild("Switch", true)
+				pcall(Utilities.SwitchToggle, listeningSwitch, Bridge.listeningOn == nil or Bridge.listeningOn())
+				row.MouseButton1Click:Connect(function()
+					if not Bridge.setListening then
+						return
+					end
+					local on = not Bridge.listeningOn()
+					Bridge.setListening(on)
+					if listeningSwitch then
+						Utilities.SwitchToggle(listeningSwitch, on)
+					end
+				end)
+			end
+			Bridge.paintListeningSwitch = function()
+				if listeningSwitch and Bridge.listeningOn then
+					pcall(Utilities.SwitchToggle, listeningSwitch, Bridge.listeningOn())
+				end
+			end
+			local loadSettingsBefore = LoadSettings
+			LoadSettings = function(...)
+				local result = table.pack(loadSettingsBefore(...))
+				Bridge.paintListeningSwitch()
+				return table.unpack(result, 1, result.n)
+			end
+
 			-- In the Music window: always Full (fullscreen, in the window); its
 			-- Close closes the window instead of shrinking to the bar
 			local originalSetState = Main.SetState
@@ -5584,9 +6231,14 @@ local function rebuildMacAssets(report)
 			end
 		end, true)
 	end})
-	for i, name in ipairs({macSounds.startup, macSounds.login}) do
-		table.insert(jobs, {string.format("Downloading sound %d/2", i), name, function()
-			macSounds.get(name, true)
+	for i, name in ipairs({macSounds.startup, macSounds.login, macSounds.notify}) do
+		table.insert(jobs, {string.format("Downloading sound %d/3", i), name, function()
+			if name == macSounds.notify then
+				-- (a missing boop only makes banners quiet)
+				pcall(macSounds.get, name, true)
+			else
+				macSounds.get(name, true)
+			end
 		end})
 	end
 	table.insert(jobs, {"Downloading font 1/1", "Inter-Bold.ttf", function()
@@ -5700,7 +6352,7 @@ local function createMacDesktop(session)
 	local windowLayer = macNew("Frame", {Name = "Windows", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 2, Parent = root})
 	local overlay = macNew("Frame", {Name = "Overlay", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 5, Parent = root})
 
-	local refreshDock, refreshMenuBar, openApp, dockIconCenter, closeMenu
+	local refreshDock, refreshMenuBar, openApp, dockIconCenter, closeMenu, notify, showAlert
 	local dock
 	-- Full screen: the menu bar and Dock slide away while a full-screen window
 	-- is in front (see updateFullscreenChrome, after the Dock)
@@ -6410,12 +7062,12 @@ local function createMacDesktop(session)
 		FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center,
 		SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2), Parent = menuLeft,
 	})
-	-- Roblox's own buttons stay in the top-left corner (they can't be hidden),
-	-- so the Apple menu starts just to the right of them
+	-- Roblox's own buttons sit in the top-left corner (unless System Settings
+	-- > Roblox hides them), so the Apple menu starts just to the right of them
 	local robloxGui = game:GetService("GuiService")
 	local function layoutMenuLeft()
 		local inset = robloxGui.TopbarInset
-		menuLeft.Position = UDim2.fromOffset(if inset.Min.X > 0 then inset.Min.X / s + 8 else 10, 0)
+		menuLeft.Position = UDim2.fromOffset(if inset.Min.X > 0 and not macTopBar.hidden then inset.Min.X / s + 8 else 10, 0)
 	end
 	table.insert(layoutCallbacks, layoutMenuLeft)
 	connect(robloxGui:GetPropertyChangedSignal("TopbarInset"), layoutMenuLeft)
@@ -6426,6 +7078,9 @@ local function createMacDesktop(session)
 		end
 		openMenu.panel:Destroy()
 		openMenu.catcher:Destroy()
+		if openMenu.anchor then
+			openMenu.anchor:Destroy()
+		end
 		if openMenu.button.Parent then
 			openMenu.button.BackgroundTransparency = 1
 		end
@@ -6527,6 +7182,120 @@ local function createMacDesktop(session)
 		end
 	end
 
+	-- A right-click menu at the pointer, with items like showMenu's
+	local function showContextMenu(items)
+		local mouse = UserInputService:GetMouseLocation() / s
+		local anchor = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(1, 1), Position = UDim2.fromOffset(mouse.X, mouse.Y), Parent = overlay})
+		local rows, panel = openPanel(anchor, 230)
+		anchor.BackgroundTransparency = 1
+		openMenu.anchor = anchor
+		panel.Position = UDim2.fromOffset(math.clamp(mouse.X, 6, math.max(6, screenW - 236)), math.max(D.menuHeight + 3, mouse.Y + 2))
+		for i, item in ipairs(items) do
+			if item == "-" then
+				menuSeparator(rows, i)
+			else
+				menuItem(rows, item, i, 14)
+			end
+		end
+		-- (opens upward when it would run off the bottom)
+		task.defer(function()
+			if panel.Parent then
+				local height = panel.AbsoluteSize.Y / s
+				if panel.Position.Y.Offset + height > D.height - 6 then
+					panel.Position = UDim2.fromOffset(panel.Position.X.Offset, math.max(D.menuHeight + 3, mouse.Y - height - 2))
+				end
+			end
+		end)
+	end
+
+	-- Renaming in place: a text box over `label` with the name in it (the
+	-- part before the extension selected). Enter or clicking away renames;
+	-- done(newPath or nil) runs after.
+	local renaming = nil
+	local function beginRename(label, path, done)
+		if renaming then
+			renaming:ReleaseFocus()
+		end
+		local name = macFiles.name(path)
+		local box = macNew("TextBox", {
+			BackgroundColor3 = C.surface, BorderSizePixel = 0, ClearTextOnFocus = false, Text = name, TextColor3 = C.ink,
+			FontFace = label.FontFace, TextSize = label.TextSize, TextXAlignment = label.TextXAlignment, TextWrapped = label.TextWrapped,
+			AnchorPoint = label.AnchorPoint, Position = label.Position, Size = label.Size, ZIndex = label.ZIndex + 3, Parent = label.Parent,
+		})
+		macCorner(box, 4)
+		macStroke(box, C.accent, 0, 2)
+		renaming = box
+		label.Visible = false
+		box:CaptureFocus()
+		local stem = if macFiles.isFile(path) then (name:match("^(.+)%.[^.]+$") or name) else name
+		box.SelectionStart = 1
+		box.CursorPosition = #stem + 1
+		box.FocusLost:Connect(function()
+			if renaming == box then
+				renaming = nil
+			end
+			local text = box.Text
+			box:Destroy()
+			label.Visible = true
+			if text == name or not text:match("%S") then
+				if done then
+					done(nil)
+				end
+				return
+			end
+			local renamed, problem = macFiles.rename(path, text)
+			if not renamed then
+				notify({app = "finder", title = "Couldn't rename “" .. name .. "”", text = problem})
+			end
+			if done then
+				done(renamed)
+			end
+		end)
+	end
+
+	-- Opens a file in the app for it (a folder in a new Finder window)
+	local function openItem(path, folder)
+		if folder then
+			openApp("finder", {path = path, newWindow = true})
+			return
+		end
+		local ext = macExtension(path)
+		if MAC_IMAGE_EXTENSIONS[ext] then
+			openApp("preview", {path = path, newWindow = true})
+		elseif MAC_AUDIO_EXTENSIONS[ext] then
+			openApp("music", {path = path})
+		elseif MAC_TEXT_EXTENSIONS[ext] then
+			openApp("notes", {path = path, newWindow = true})
+		else
+			notify({app = "finder", title = "There's no app to open “" .. macFiles.name(path) .. "”", text = "macOS opens text files, pictures and songs."})
+		end
+	end
+
+	-- Empty Trash, after asking
+	local function confirmEmptyTrash()
+		local count = macFiles.trashCount()
+		if count == 0 then
+			return
+		end
+		local confirmed = showAlert({
+			title = "Are you sure you want to permanently erase the items in the Trash?",
+			message = "You can't undo this action. " .. count .. (if count == 1 then " item" else " items") .. " will be deleted.",
+			confirm = "Empty Trash",
+		})
+		if confirmed then
+			macFiles.deleteForGood()
+		end
+	end
+
+	-- Moves to the Trash, with a note if it can't
+	local function trashItem(path)
+		local moved, problem = macFiles.trash(path)
+		if not moved then
+			notify({app = "finder", title = "Couldn't move “" .. macFiles.name(path) .. "” to the Trash", text = problem})
+		end
+		return moved
+	end
+
 	local menuTitles = {}
 	local function menuTitle(text, weight, order, items, icon)
 		local button = macButton(menuLeft, {
@@ -6575,7 +7344,7 @@ local function createMacDesktop(session)
 	-- seconds left, and the alert confirms itself when it runs out. Return
 	-- confirms and Escape cancels. Yields; returns confirmed, checked.
 	local alertOpen = false
-	local function showAlert(spec)
+	function showAlert(spec)
 		if alertOpen then
 			return false, false
 		end
@@ -6834,15 +7603,38 @@ local function createMacDesktop(session)
 		}
 	end, I.apple)
 
+	-- The desktop's icons (filled in further down): makeNew(kind),
+	-- selected() and rename(), like a Finder window's
+	local desktopFiles = {}
 	local standardMenus = {
 		{"File", function()
+			-- New things go in the front Finder window's folder, else on the desktop
+			local finder = frontWindow and not frontWindow.closed and frontWindow.finder or nil
+			local place = finder or desktopFiles
+			local canMake = place.makeNew ~= nil and not (finder and finder.inTrash())
+			local chosen = place.selected and place.selected() or nil
+			local trashed = finder ~= nil and finder.inTrash()
 			return {
 				{"New Finder Window", function()
 					openApp("finder", {newWindow = true})
 				end},
+				{"New Folder", if canMake then function()
+					place.makeNew("folder")
+				end else nil},
+				{"New Text File", if canMake then function()
+					place.makeNew("text")
+				end else nil},
 				{"Open Notes", function()
 					openApp("notes")
 				end},
+				"-",
+				{"Rename", if chosen and not trashed then function()
+					place.rename()
+				end else nil},
+				{"Move to Trash", if chosen and not trashed then function()
+					trashItem(chosen.path)
+				end else nil},
+				{"Empty Trash…", if macFiles.trashCount() > 0 then confirmEmptyTrash else nil},
 				"-",
 				{"Close Window", frontAction("close")},
 			}
@@ -6973,8 +7765,9 @@ local function createMacDesktop(session)
 			local state = macReadNetwork()
 			glyph.set(state, true)
 			circle.BackgroundColor3 = if state.connected then C.accent else Color3.fromRGB(150, 150, 158)
-			title.Text = if state.wifiOn then macGameName() else "Ethernet"
+			title.Text = macNetworkName(state)
 			status.Text = if not state.connected then "Not Connected"
+				elseif state.real and state.signal then "Connected · " .. state.signal .. "% signal"
 				elseif state.ping then "Connected · " .. state.ping .. " ms"
 				else "Connected"
 		end
@@ -7144,7 +7937,10 @@ local function createMacDesktop(session)
 			if body then
 				body:Destroy()
 			end
-			toggle.set(macNetwork.wifiOn)
+			-- (the PC's own Wi-Fi, from the helper, can't be switched from here)
+			local state = macReadNetwork()
+			toggle.button.Visible = not state.real
+			toggle.set(state.wifiOn)
 			body = macNew("Frame", {
 				BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.Y, Size = UDim2.fromScale(1, 0),
 				LayoutOrder = 2, Parent = panel,
@@ -7152,7 +7948,7 @@ local function createMacDesktop(session)
 			macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Parent = body})
 			menuSeparator(body, 1, style)
 			-- With Wi-Fi off the game is still connected, so it must be wired
-			panelText(body, if macNetwork.wifiOn then "Known Network" else "Other Connections", 2, style, 12, Enum.FontWeight.SemiBold)
+			panelText(body, if state.wifiOn and state.connected then "Known Network" else "Other Connections", 2, style, 12, Enum.FontWeight.SemiBold)
 			network = panelNetwork(body, 3, style)
 			menuSeparator(body, 4, style)
 			menuItem(body, {"Wi-Fi Settings…", function()
@@ -7160,11 +7956,13 @@ local function createMacDesktop(session)
 			end}, 5, 9, style)
 		end
 		fill()
-		panel.Destroying:Connect(macOnNetwork(function()
+		local function refill()
 			if panel.Parent then
 				fill()
 			end
-		end))
+		end
+		panel.Destroying:Connect(macOnNetwork(refill))
+		panel.Destroying:Connect(macHelper.onChange(refill))
 		task.spawn(function()
 			while panel.Parent do
 				task.wait(1)
@@ -7178,14 +7976,21 @@ local function createMacDesktop(session)
 	local function showBatteryMenu(button)
 		local panel, frame = openPanel(button, 290, STATUS_RADIUS)
 		local style = addMenuGlass(frame, "battery")
+		local battery = macHelper.battery()
 		local header = panelHeader(panel, "Battery", 1, style)
-		macLabel(header, "Unknown", 14, Enum.FontWeight.Regular, style.soft, {
+		macLabel(header, macBatteryText(battery), 14, Enum.FontWeight.Regular, style.soft, {
 			AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -9, 0, 0), Size = UDim2.new(0.5, 0, 1, 0),
 			TextXAlignment = Enum.TextXAlignment.Right, TextTransparency = style.softFade,
 		})
 		-- (a gap under the header: right below it Roblox cut off the line's top)
 		macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 6), LayoutOrder = 2, Parent = panel})
-		panelText(panel, "Power Source: Unknown", 3, style)
+		if type(battery) == "table" then
+			local left = tonumber(battery.minutes_left)
+			panelText(panel, "Power Source: " .. (if battery.plugged then "Power Adapter" else "Battery")
+				.. (if battery.charging then " (charging)" elseif left then string.format(" (%d:%02d left)", left // 60, left % 60) else ""), 3, style)
+		else
+			panelText(panel, if battery == nil then "Power Source: Unknown (start the PC helper)" else "Power Source: Power Adapter", 3, style)
+		end
 		menuSeparator(panel, 4, style)
 		panelText(panel, "No Apps Using Significant Energy", 5, style)
 		menuSeparator(panel, 6, style)
@@ -7222,7 +8027,10 @@ local function createMacDesktop(session)
 		return button
 	end
 	local batteryButton = statusItem(40, 1, showBatteryMenu)
-	macImage(batteryButton, MACOS_ICONS.batteryUnknown, 22, white, {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5)})
+	local menuBattery = macBatteryGlyph(macNew("Frame", {
+		BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(25, 12), Parent = batteryButton,
+	}), white)
 	local wifiButton = statusItem(32, 2, showWifiMenu)
 	local menuWifi = macWifiGlyph(macNew("Frame", {
 		BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
@@ -7244,8 +8052,40 @@ local function createMacDesktop(session)
 	macNew("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), Parent = clockLabel})
 	local function refreshStatus()
 		menuWifi.set(macReadNetwork())
+		-- (a PC without a battery shows none, like a desktop Mac)
+		local battery = macHelper.battery()
+		menuBattery.set(battery)
+		batteryButton.Visible = battery ~= false
 	end
 	local stopNetwork = macOnNetwork(refreshStatus)
+	-- A banner when macOS connects to the PC helper, and when it loses it
+	local helperBanner = nil -- what the last banner said: true connected, false lost
+	local function announceHelper()
+		local seen = macHelper.status ~= nil
+		if seen == helperBanner or (not seen and helperBanner == nil) or not notify then
+			return
+		end
+		helperBanner = seen
+		if seen then
+			local network, battery = macReadNetwork(), macHelper.battery()
+			local parts = {
+				if not network.connected then "No network"
+					elseif network.wifiOn then "Wi-Fi “" .. macNetworkName(network) .. "”" .. (if network.signal then " (" .. network.signal .. "%)" else "")
+					else "Ethernet",
+				if type(battery) == "table" then "battery " .. macBatteryText(battery) .. (if battery.charging then ", charging" else "") else "no battery",
+			}
+			notify({app = "settings", title = "Connected to your PC", text = table.concat(parts, " · ") .. ". Safari and YouTube are ready."})
+		else
+			notify({app = "settings", title = "Lost the PC helper", text = "Battery, Wi-Fi, Safari and YouTube need macos_helper.py running."})
+		end
+	end
+	local stopHelper = macHelper.onChange(function()
+		refreshStatus()
+		announceHelper()
+	end)
+	macHelper.start()
+	-- (already connected at login: said once the desktop is up)
+	task.delay(2, announceHelper)
 
 	-- ---------- Dock ----------
 	dock = macNew("Frame", {
@@ -7560,7 +8400,7 @@ local function createMacDesktop(session)
 			end
 			-- (YouTube: a search or a link to play; Timer: seconds to count down;
 			-- Music: a category to show)
-			if (args.query or args.kind or args.seconds or args.category) and win.handle then
+			if (args.query or args.kind or args.seconds or args.category or args.url) and win.handle then
 				win.handle(args)
 			end
 			return
@@ -7577,17 +8417,19 @@ local function createMacDesktop(session)
 		end
 	end
 
-	-- Finder: browses the executor's workspace folder
+	-- Finder: browses the executor's workspace folder. Right-click for New
+	-- Folder, New Text File, Rename, Duplicate and Move to Trash; the Trash
+	-- can put things back or be emptied.
 	appBuilders.finder = function(args)
 		local sidebarWidth = 190
 		openWindow({
 			app = "finder", title = "Workspace", width = 820, height = 500, background = C.surface, minWidth = 560, minHeight = 300,
-			sidebarWidth = sidebarWidth, titleLeft = sidebarWidth + 92,
+			sidebarWidth = sidebarWidth, titleLeft = sidebarWidth + 130,
 			build = function(win)
 				local current = nil
 				local history, future = {}, {}
 				local sidebarButtons = {}
-				local navigate
+				local navigate, refresh
 
 				-- Scrolls when the window is stretched too short to show it all
 				local list = macNew("ScrollingFrame", {
@@ -7614,20 +8456,21 @@ local function createMacDesktop(session)
 				end
 				sidebarHeader("Favorites", 1)
 				sidebarItem("Workspace", I.home, "", 2)
-				local ok, rootEntries = pcall(macListFolder, "")
+				sidebarItem("Desktop", I.laptop, MAC_DESKTOP_FOLDER, 3)
+				local ok, rootEntries = pcall(macFiles.list, "")
 				if ok then
 					local shown = 0
 					for _, entry in ipairs(rootEntries) do
-						if entry.folder and shown < 6 then
+						if entry.folder and shown < 6 and entry.path ~= MAC_DESKTOP_FOLDER then
 							shown += 1
-							sidebarItem(entry.name, I.folder, entry.path, 2 + shown)
+							sidebarItem(entry.name, I.folder, entry.path, 3 + shown)
 						end
 					end
 				end
 				sidebarHeader("Locations", 20)
 				sidebarItem("Trash", I.trash, MAC_TRASH_PATH, 21)
 
-				-- Back / forward
+				-- Back / forward, New Folder, and Empty (in the Trash)
 				local function toolButton(icon, x)
 					local button = macButton(win.body, {
 						Position = UDim2.fromOffset(x, 12), Size = UDim2.fromOffset(30, 28),
@@ -7645,29 +8488,39 @@ local function createMacDesktop(session)
 				end
 				local backButton, backIcon = toolButton(I.back, sidebarWidth + 26)
 				local forwardButton, forwardIcon = toolButton(I.forward, sidebarWidth + 58)
+				local newFolderButton = toolButton(I.folderPlus, sidebarWidth + 94)
+				local emptyButton = macButton(win.body, {
+					AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 13), Size = UDim2.fromOffset(70, 26),
+					BackgroundColor3 = C.line, BackgroundTransparency = 0.9, Visible = false, ZIndex = 5,
+				})
+				macCorner(emptyButton, UDim.new(1, 0))
+				macLabel(emptyButton, "Empty", 13, Enum.FontWeight.Medium, C.ink, {Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 6})
 
 				-- File list
 				local content = win.content
 				local header = macNew("Frame", {BackgroundTransparency = 1, Position = UDim2.fromOffset(4, 0), Size = UDim2.new(1, -16, 0, 24), Parent = content})
 				macLabel(header, "Name", 12, Enum.FontWeight.SemiBold, C.inkSoft, {Position = UDim2.fromOffset(36, 0), Size = UDim2.new(0.6, -36, 1, 0)})
-				macLabel(header, "Kind", 12, Enum.FontWeight.SemiBold, C.inkSoft, {Position = UDim2.fromScale(0.62, 0), Size = UDim2.fromScale(0.38, 1)})
+				local kindHeader = macLabel(header, "Kind", 12, Enum.FontWeight.SemiBold, C.inkSoft, {Position = UDim2.fromScale(0.62, 0), Size = UDim2.fromScale(0.38, 1)})
 				macNew("Frame", {
 					BackgroundColor3 = C.line, BackgroundTransparency = 0.9, BorderSizePixel = 0,
 					Position = UDim2.new(0, 4, 0, 24), Size = UDim2.new(1, -20, 0, 1), Parent = content,
 				})
+				-- (right-clicks on the empty part of the list land on this)
+				local backdrop = macButton(content, {Position = UDim2.fromOffset(0, 26), Size = UDim2.new(1, 0, 1, -26), ZIndex = 1})
 				local scroller = macNew("ScrollingFrame", {
 					BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.fromOffset(4, 27), Size = UDim2.new(1, -12, 1, -35),
 					CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 5,
 					ScrollBarImageColor3 = C.line, ScrollBarImageTransparency = 0.6,
-					ScrollingDirection = Enum.ScrollingDirection.Y, Parent = content,
+					ScrollingDirection = Enum.ScrollingDirection.Y, ZIndex = 2, Parent = content,
 				})
 				macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Parent = scroller})
 				local emptyLabel = macLabel(content, "", 15, Enum.FontWeight.Medium, C.inkSoft, {
 					AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(300, 30),
-					TextXAlignment = Enum.TextXAlignment.Center, Visible = false,
+					TextXAlignment = Enum.TextXAlignment.Center, Visible = false, ZIndex = 2,
 				})
 
 				local selected = nil
+				local rows = {}
 				local function paintRow(row, on)
 					row.button.BackgroundColor3 = if on then C.accent else C.zebra
 					row.button.BackgroundTransparency = if on or row.striped then 0 else 1
@@ -7675,18 +8528,200 @@ local function createMacDesktop(session)
 					row.kind.TextColor3 = if on then white else C.inkSoft
 					row.icon.ImageColor3 = if on then white else row.iconColor
 				end
+				local function select(row)
+					if selected and selected ~= row and selected.button.Parent then
+						paintRow(selected, false)
+					end
+					selected = row
+					if row then
+						paintRow(row, true)
+					end
+				end
+				local inTrash = function()
+					return current == MAC_TRASH_PATH
+				end
+				local function folderPath()
+					return if inTrash() then nil else current
+				end
 				local function openEntry(entry)
-					if entry.folder then
+					if inTrash() then
+						notify({app = "finder", title = "“" .. entry.name .. "” is in the Trash", text = "Put it back to open it (right-click > Put Back)."})
+					elseif entry.folder then
 						navigate(entry.path)
+					else
+						openItem(entry.path, false)
+					end
+				end
+
+				-- New Folder / New Text File here, named in place straight away
+				local renameWhenListed = nil
+				local function makeNew(kind)
+					local folder = folderPath()
+					if not folder then
 						return
 					end
-					local ext = macExtension(entry.name)
-					if MAC_IMAGE_EXTENSIONS[ext] then
-						openApp("preview", {path = entry.path, newWindow = true})
-					elseif MAC_AUDIO_EXTENSIONS[ext] then
-						openApp("music", {path = entry.path})
-					elseif MAC_TEXT_EXTENSIONS[ext] then
-						openApp("notes", {path = entry.path, newWindow = true})
+					local ok2, path = pcall(if kind == "folder" then macFiles.newFolder else macFiles.newTextFile, folder)
+					if not ok2 then
+						notify({app = "finder", title = "Couldn't make it here", text = tostring(path)})
+						return
+					end
+					renameWhenListed = path
+					refresh()
+				end
+				local function entryMenu(entry, row)
+					select(row)
+					if inTrash() then
+						showContextMenu({
+							{"Put Back", function()
+								local back, problem = macFiles.putBack(entry.path)
+								if not back then
+									notify({app = "finder", title = "Couldn't put “" .. entry.name .. "” back", text = problem})
+								end
+							end},
+							"-",
+							{"Delete Immediately…", function()
+								local confirmed = showAlert({
+									title = "Delete “" .. entry.name .. "” for good?",
+									message = "You can't undo this.",
+									confirm = "Delete",
+								})
+								if confirmed then
+									macFiles.deleteForGood(entry.path)
+								end
+							end},
+						})
+						return
+					end
+					showContextMenu({
+						{"Open", function()
+							openEntry(entry)
+						end},
+						"-",
+						{"Rename", function()
+							if row.name.Parent then
+								beginRename(row.name, entry.path)
+							end
+						end},
+						{"Duplicate", function()
+							local copy, problem = macFiles.duplicate(entry.path)
+							if not copy then
+								notify({app = "finder", title = "Couldn't duplicate “" .. entry.name .. "”", text = problem})
+							end
+						end},
+						{"Copy Path", function()
+							pcall(setclipboard, entry.path)
+						end},
+						"-",
+						{"Move to Trash", function()
+							trashItem(entry.path)
+						end},
+					})
+				end
+				local emptyTrash = confirmEmptyTrash
+				local function backgroundMenu()
+					select(nil)
+					if inTrash() then
+						showContextMenu({{"Empty Trash…", if macFiles.trashCount() > 0 then emptyTrash else nil}})
+						return
+					end
+					showContextMenu({
+						{"New Folder", function()
+							makeNew("folder")
+						end},
+						{"New Text File", function()
+							makeNew("text")
+						end},
+						"-",
+						{"Copy Path", function()
+							pcall(setclipboard, current)
+						end},
+					})
+				end
+				backdrop.MouseButton2Click:Connect(backgroundMenu)
+				backdrop.MouseButton1Click:Connect(function()
+					select(nil)
+				end)
+
+				-- Lists `current` again (after a change), keeping the selection
+				local function list(keepSelected)
+					local keep = keepSelected and selected and selected.entry.path
+					selected = nil
+					table.clear(rows)
+					for _, child in ipairs(scroller:GetChildren()) do
+						if child:IsA("GuiObject") then
+							child:Destroy()
+						end
+					end
+					local trash = inTrash()
+					emptyButton.Visible = trash
+					newFolderButton.Visible = not trash
+					kindHeader.Text = if trash then "Was in" else "Kind"
+					local listed, entries = pcall(macFiles.list, if trash then MAC_TRASH_FOLDER else current)
+					if trash and not listed then
+						listed, entries = true, {}
+					end
+					if not listed then
+						emptyLabel.Text = "Can't open this folder"
+						emptyLabel.Visible = true
+						return
+					end
+					emptyLabel.Text = if trash then "Trash is empty" else "This folder is empty"
+					emptyLabel.Visible = #entries == 0
+					local origins = if trash then macFiles.trashIndex() else {}
+					for i, entry in ipairs(entries) do
+						if i > 400 then
+							break
+						end
+						local kind, icon = macFileKind(entry.name, entry.folder)
+						if trash then
+							local origin = origins[entry.name]
+							kind = if type(origin) == "string" then (if macFiles.parent(origin) == "" then "Workspace" else macFiles.parent(origin)) else "—"
+						end
+						local striped = i % 2 == 0
+						local button = macButton(scroller, {
+							Size = UDim2.new(1, -6, 0, 28), LayoutOrder = i, BackgroundColor3 = C.zebra,
+							BackgroundTransparency = if striped then 0 else 1, ZIndex = 3,
+						})
+						macCorner(button, 6)
+						local iconColor = if entry.folder then Color3.fromRGB(64, 156, 255) else C.inkSoft
+						local row = {
+							entry = entry, button = button, striped = striped, iconColor = iconColor,
+							icon = macImage(button, icon, 17, iconColor, {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 10, 0.5, 0), ZIndex = 4}),
+							name = macLabel(button, entry.name, 14, Enum.FontWeight.Regular, C.ink, {
+								Position = UDim2.fromOffset(36, 2), Size = UDim2.new(0.6, -36, 1, -4), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 4,
+							}),
+							kind = macLabel(button, kind, 14, Enum.FontWeight.Regular, C.inkSoft, {
+								Position = UDim2.fromScale(0.62, 0), Size = UDim2.new(0.38, -8, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 4,
+							}),
+						}
+						rows[entry.path] = row
+						local lastClick = 0
+						button.MouseButton1Click:Connect(function()
+							local now = os.clock()
+							if selected == row and now - lastClick < 0.4 then
+								openEntry(entry)
+								return
+							end
+							lastClick = now
+							select(row)
+						end)
+						button.MouseButton2Click:Connect(function()
+							entryMenu(entry, row)
+						end)
+						if keep == entry.path then
+							select(row)
+						end
+					end
+					if renameWhenListed and rows[renameWhenListed] then
+						local row = rows[renameWhenListed]
+						renameWhenListed = nil
+						select(row)
+						task.defer(beginRename, row.name, row.entry.path)
+					end
+				end
+				function refresh()
+					if current ~= nil then
+						list(true)
 					end
 				end
 
@@ -7700,70 +8735,34 @@ local function createMacDesktop(session)
 					end
 					current = path
 					win.reopenArgs = {path = path}
-					selected = nil
-					for _, child in ipairs(scroller:GetChildren()) do
-						if child:IsA("GuiObject") then
-							child:Destroy()
-						end
-					end
 					win.setTitle(if path == "" then "Workspace" elseif path == MAC_TRASH_PATH then "Trash" else path:match("([^/]+)$") or path)
 					for buttonPath, button in pairs(sidebarButtons) do
 						button.BackgroundTransparency = if buttonPath == path then 0.91 else 1
 					end
 					backIcon.ImageTransparency = if #history > 0 then 0 else 0.65
 					forwardIcon.ImageTransparency = if #future > 0 then 0 else 0.65
-					if path == MAC_TRASH_PATH then
-						emptyLabel.Text = "Trash is empty"
-						emptyLabel.Visible = true
-						return
-					end
-					local listed, entries = pcall(macListFolder, path)
-					if not listed then
-						emptyLabel.Text = "Can't open this folder"
-						emptyLabel.Visible = true
-						return
-					end
-					emptyLabel.Text = "This folder is empty"
-					emptyLabel.Visible = #entries == 0
-					for i, entry in ipairs(entries) do
-						if i > 400 then
-							break
-						end
-						local kind, icon = macFileKind(entry.name, entry.folder)
-						local striped = i % 2 == 0
-						local button = macButton(scroller, {
-							Size = UDim2.new(1, -6, 0, 28), LayoutOrder = i, BackgroundColor3 = C.zebra,
-							BackgroundTransparency = if striped then 0 else 1,
-						})
-						macCorner(button, 6)
-						local iconColor = if entry.folder then Color3.fromRGB(64, 156, 255) else C.inkSoft
-						local row = {
-							button = button, striped = striped, iconColor = iconColor,
-							icon = macImage(button, icon, 17, iconColor, {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 10, 0.5, 0)}),
-							name = macLabel(button, entry.name, 14, Enum.FontWeight.Regular, C.ink, {
-								Position = UDim2.fromOffset(36, 0), Size = UDim2.new(0.6, -36, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd,
-							}),
-							kind = macLabel(button, kind, 14, Enum.FontWeight.Regular, C.inkSoft, {
-								Position = UDim2.fromScale(0.62, 0), Size = UDim2.new(0.38, -8, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd,
-							}),
-						}
-						local lastClick = 0
-						button.MouseButton1Click:Connect(function()
-							local now = os.clock()
-							if selected == row and now - lastClick < 0.4 then
-								openEntry(entry)
-								return
-							end
-							lastClick = now
-							if selected then
-								paintRow(selected, false)
-							end
-							selected = row
-							paintRow(row, true)
-						end)
-					end
+					list(false)
 					scroller.CanvasPosition = Vector2.zero
 				end
+				win.openPath = function(path)
+					navigate(path)
+				end
+
+				-- For the menu bar's File menu
+				win.finder = {
+					folder = folderPath,
+					makeNew = makeNew,
+					selected = function()
+						return selected and selected.button.Parent and selected.entry or nil
+					end,
+					rename = function()
+						if selected and selected.name.Parent and not inTrash() then
+							beginRename(selected.name, selected.entry.path)
+						end
+					end,
+					inTrash = inTrash,
+					emptyTrash = emptyTrash,
+				}
 
 				backButton.MouseButton1Click:Connect(function()
 					if #history > 0 then
@@ -7775,6 +8774,34 @@ local function createMacDesktop(session)
 					if #future > 0 then
 						table.insert(history, current)
 						navigate(table.remove(future), true)
+					end
+				end)
+				newFolderButton.MouseButton1Click:Connect(function()
+					makeNew("folder")
+				end)
+				emptyButton.MouseButton1Click:Connect(function()
+					task.spawn(emptyTrash)
+				end)
+				table.insert(win.cleanup, macFiles.onChange(refresh))
+				-- (and changes made some other way, like Terminal or another script)
+				task.spawn(function()
+					local last = nil
+					while not win.closed do
+						task.wait(2)
+						if win.closed or renaming then
+							continue
+						end
+						local folder = if inTrash() then MAC_TRASH_FOLDER else current
+						local okList, entries = pcall(macFiles.list, folder)
+						local names = {}
+						for _, entry in ipairs(okList and entries or {}) do
+							table.insert(names, entry.name)
+						end
+						local fingerprint = folder .. "\n" .. table.concat(names, "\n")
+						if last and fingerprint ~= last and last:match("^[^\n]*") == folder then
+							refresh()
+						end
+						last = fingerprint
 					end
 				end)
 				navigate(args.path or "")
@@ -8171,7 +9198,7 @@ local function createMacDesktop(session)
 			end
 			local id = false
 			if MAC_IMAGE_EXTENSIONS[macExtension(path)] and fileExists(path) then
-				local ok, asset = pcall(getcustomasset, path)
+				local ok, asset = pcall(macCustomAsset, path)
 				id = ok and asset or false
 			end
 			images[path] = id
@@ -8229,7 +9256,7 @@ local function createMacDesktop(session)
 							path = base .. kind
 							writefile(path, data)
 						end
-						id = getcustomasset(path)
+						id = macCustomAsset(path)
 					end)
 					images[value] = id
 					downloads[value] = nil
@@ -8341,12 +9368,14 @@ local function createMacDesktop(session)
 				end
 				node.image = if image ~= nil then image
 					else pictures["cover.png"] or pictures["cover.jpg"] or pictures["cover.jpeg"] or pictures["folder.png"] or pictures["folder.jpg"]
+				-- (the listening image: behind the lyrics while a song plays)
+				node.listening = info.listening
 				for _, entry in ipairs(entries) do
 					if entry.folder then
 						if depth < 12 then
 							table.insert(node.children, read(entry.path, node, depth + 1))
 						end
-					elseif MAC_AUDIO_EXTENSIONS[macExtension(entry.name)] then
+					elseif MAC_AUDIO_EXTENSIONS[macExtension(entry.name)] or (macExtension(entry.name) == "sound" and macSoundId(entry.path)) then
 						local key = entry.name:lower()
 						local bare = key:gsub("%.%w+$", "")
 						local detail = details[key] or details[bare] or {}
@@ -8363,11 +9392,14 @@ local function createMacDesktop(session)
 								or files[bare .. ".lrc"] or files[bare .. ".lyrics.txt"] or files[bare .. ".txt"]
 							lyrics = if found then path .. "/" .. found else nil
 						end
+						local soundId = if macExtension(entry.name) == "sound" then macSoundId(entry.path) else nil
 						table.insert(node.songs, {
 							path = entry.path, file = entry.name, category = node,
+							sound = if soundId then "rbxassetid://" .. soundId else nil, soundId = soundId,
 							title = textOf(detail.title) or (entry.name:gsub("%.%w+$", "")),
 							artist = textOf(detail.artist) or node.artist,
 							image = detail.image or detail.cover or pictures[bare .. ".png"] or pictures[bare .. ".jpg"] or pictures[bare .. ".jpeg"],
+							listening = detail.listening,
 							volume = if songVolume then math.clamp(songVolume, 0, 2) else nil,
 							order = order[key] or order[bare] or math.huge,
 							lyrics = lyrics,
@@ -8544,6 +9576,48 @@ local function createMacDesktop(session)
 			local relative = value:gsub("\\", "/"):gsub("^%./", "")
 			return localImage(folder .. "/" .. relative) or localImage(relative)
 		end
+		-- A song's listening image (or the nearest category's), as an asset id
+		local function listeningAsset(song, node)
+			if song.listening ~= nil then
+				local asset = assetFor(song.listening, node.path)
+				if asset then
+					return asset
+				end
+			end
+			while node do
+				if node.listening ~= nil then
+					local asset = assetFor(node.listening, node.path)
+					if asset then
+						return asset
+					end
+				end
+				node = node.parent
+			end
+			return nil
+		end
+		-- Listening images on or off (macOS's setting, on unless switched off):
+		-- Music's lyrics and Masters' Now Playing both follow it
+		bridge.listeners = bridge.listeners or {}
+		function bridge.listeningOn()
+			return macSettings.listeningImages ~= false
+		end
+		function bridge.setListening(on)
+			macSettings.listeningImages = on == true
+			saveMacSettings()
+			for _, fn in ipairs(table.clone(bridge.listeners)) do
+				task.spawn(fn)
+			end
+			if bridge.repaintListening then
+				bridge.repaintListening()
+			end
+			if bridge.paintListeningSwitch then
+				bridge.paintListeningSwitch()
+			end
+		end
+		function bridge.listeningFor(id)
+			local song = bridge.listeningOn() and tonumber(id) and bridge.snapshot.songs[tonumber(id)]
+			return song and song.listening or nil
+		end
 		local function updateBridge(root)
 			local songs, categories = {}, {}
 			local function add(node)
@@ -8562,6 +9636,7 @@ local function createMacDesktop(session)
 						category = if node.parent then node.title else "Music", lyrics = song.lyrics,
 						duration = bridge.durations[song.path],
 						cover = (if song.image ~= nil then assetFor(song.image, node.path) else nil) or cover,
+						listening = listeningAsset(song, node),
 					}
 				end
 				if #ids > 0 then
@@ -8577,7 +9652,7 @@ local function createMacDesktop(session)
 				task.spawn(function()
 					for _, song in pairs(songs) do
 						if not bridge.durations[song.path] then
-							local ok, asset = pcall(getcustomasset, song.path)
+							local ok, asset = pcall(macSongAsset, song)
 							if ok then
 								local probe = Instance.new("Sound")
 								probe.Volume = 0
@@ -8711,6 +9786,24 @@ local function createMacDesktop(session)
 						end
 						return cover
 					end
+					-- A song's listening image (or the nearest category's) and the
+					-- folder it's named from; nil if there's none
+					local function listeningOf(song)
+						if not song then
+							return nil
+						end
+						if song.listening ~= nil and song.category then
+							return song.listening, song.category.path
+						end
+						local node = song.category
+						while node do
+							if node.listening ~= nil then
+								return node.listening, node.path
+							end
+							node = node.parent
+						end
+						return nil
+					end
 
 					-- ---- The player, in the title bar ----
 					local x0 = sidebarWidth + 22
@@ -8773,7 +9866,7 @@ local function createMacDesktop(session)
 					end)
 					local styleCatcher = macButton(body, {Size = UDim2.fromScale(1, 1), Visible = false, ZIndex = 29})
 					local styleMenu = macNew("Frame", {
-						AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -54, 0, 44), Size = UDim2.fromOffset(196, 8 + #STYLES * 30),
+						AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -54, 0, 44), Size = UDim2.fromOffset(196, 8 + #STYLES * 30 + 41),
 						BackgroundColor3 = C.menu, BorderSizePixel = 0, Visible = false, ZIndex = 30, Parent = body,
 					})
 					macCorner(styleMenu, 10)
@@ -8807,6 +9900,31 @@ local function createMacDesktop(session)
 						end)
 						styleRows[style.key] = {row = row, check = check}
 					end
+					-- Under the styles: Listening Images, on or off (every style follows it)
+					local listeningTop = 4 + #STYLES * 30
+					macNew("Frame", {
+						BackgroundColor3 = C.line, BackgroundTransparency = 0.88, BorderSizePixel = 0,
+						Position = UDim2.new(0, 12, 0, listeningTop + 5), Size = UDim2.new(1, -24, 0, 1), ZIndex = 31, Parent = styleMenu,
+					})
+					local listeningRow = macButton(styleMenu, {
+						Position = UDim2.fromOffset(4, listeningTop + 11), Size = UDim2.new(1, -8, 0, 28),
+						BackgroundColor3 = C.accent, ZIndex = 31,
+					})
+					macCorner(listeningRow, 6)
+					local listeningCheck = macImage(listeningRow, I.check, 13, C.ink, {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0), ZIndex = 32})
+					local listeningLabel = macLabel(listeningRow, "Listening Images", 13, Enum.FontWeight.Medium, C.ink, {
+						Position = UDim2.fromOffset(28, 0), Size = UDim2.new(1, -32, 1, 0), ZIndex = 32,
+					})
+					listeningRow.MouseEnter:Connect(function()
+						listeningRow.BackgroundTransparency = 0
+						listeningLabel.TextColor3 = white
+						listeningCheck.ImageColor3 = white
+					end)
+					listeningRow.MouseLeave:Connect(function()
+						listeningRow.BackgroundTransparency = 1
+						listeningLabel.TextColor3 = C.ink
+						listeningCheck.ImageColor3 = C.ink
+					end)
 					local function closeStyleMenu()
 						styleMenu.Visible = false
 						styleCatcher.Visible = false
@@ -8818,6 +9936,8 @@ local function createMacDesktop(session)
 							entry.check.Visible = key == (macSettings.musicMode or "macos")
 							entry.row.BackgroundTransparency = 1
 						end
+						listeningCheck.Visible = macSettings.listeningImages ~= false
+						listeningRow.BackgroundTransparency = 1
 						styleMenu.Visible = open
 						styleCatcher.Visible = open
 					end)
@@ -8905,7 +10025,7 @@ local function createMacDesktop(session)
 						if not song then
 							return false
 						end
-						local ok, id = pcall(getcustomasset, song.path)
+						local ok, id = pcall(macSongAsset, song)
 						if not ok then
 							lcdTitle.Text = "Can't play " .. song.title
 							lcdSub.Text = "The file couldn't be loaded"
@@ -9127,8 +10247,10 @@ local function createMacDesktop(session)
 							return false
 						end
 						library, fingerprint = newLibrary, newPrint
-						updateBridge(library)
+						-- (cleared first, so Masters' copy doesn't keep "no picture" for one
+						-- that's only just been saved)
 						table.clear(images) -- a picture may have been swapped for another of the same name
+						updateBridge(library)
 						local byPath = {}
 						for _, song in ipairs(songsUnder(library)) do
 							byPath[song.path] = song
@@ -9210,6 +10332,17 @@ local function createMacDesktop(session)
 					})
 					macCorner(lyricsPanel, 14)
 					local lyricsGradient = macNew("UIGradient", {Rotation = 90, Parent = lyricsPanel})
+					-- The song's listening image, darkened so the lyrics stay readable
+					local lyricsArt = macNew("ImageLabel", {
+						BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ScaleType = Enum.ScaleType.Crop, Visible = false, Parent = lyricsPanel,
+					})
+					local lyricsArtShade = macNew("Frame", {
+						BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.45, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1),
+						Visible = false, Parent = lyricsPanel,
+					})
+					lyricsArt:GetPropertyChangedSignal("Visible"):Connect(function()
+						lyricsArtShade.Visible = lyricsArt.Visible
+					end)
 					local lyricsInfo = macNew("Frame", {
 						BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 30, 0.5, 0),
 						Size = UDim2.fromOffset(210, 300), Parent = lyricsPanel,
@@ -9231,6 +10364,62 @@ local function createMacDesktop(session)
 					-- (lines ahead, lines already sung, and the line being sung)
 					local LINE_AHEAD, LINE_SUNG, LINE_NOW = 0.5, 0.62, 0
 					local shownLyrics = {lyrics = nil, rows = {}, active = 0, song = nil, style = nil}
+
+					-- Lyric rows are sized here, not with AutomaticSize: under the
+					-- desktop's fractional scale AutomaticSize makes a wrapped line a
+					-- hair too short, and Roblox then doesn't draw its last line at all
+					-- ("You ban the wrong people, then" with the rest gone). Each row is
+					-- measured a little narrower than it is, given a few pixels to
+					-- spare, and measured again when the list's width changes.
+					local TextService = game:GetService("TextService")
+					local measured = {}
+					local function textHeight(text, font, size, width)
+						local key = table.concat({text, size, width, font.Family, tostring(font.Weight)}, "\0")
+						if not measured[key] then
+							local params = Instance.new("GetTextBoundsParams")
+							params.Text, params.Font, params.Size, params.Width = text, font, size, width
+							local ok, bounds = pcall(TextService.GetTextBoundsAsync, TextService, params)
+							-- (a rough guess if Roblox can't measure it)
+							measured[key] = if ok then bounds.Y else size * 1.3 * math.max(1, math.ceil(#text * size * 0.55 / width))
+						end
+						return measured[key]
+					end
+					-- entries: {label, padX, padY} (the label's own padding); inset: the
+					-- list's padding left and right
+					local function fitLyricRows(list, entries, inset)
+						local width = math.floor(list.AbsoluteSize.X / getScale()) - inset
+						if width < 60 then
+							return
+						end
+						for _, entry in ipairs(entries) do
+							local label, padX, padY = entry[1], entry[2], entry[3]
+							if label.Parent then
+								-- (an empty row, an unsynced break, is just a small space)
+								local height = if label.Text == "" then label.TextSize else textHeight(label.Text, label.FontFace, label.TextSize, width - padX - 6) + 4
+								label.Size = UDim2.new(1, 0, 0, math.ceil(height) + padY)
+							end
+						end
+					end
+					-- Fits a list's rows now (it yields while measuring) and whenever
+					-- its width changes
+					local function keepFitted(list, entries, inset)
+						local pending = false
+						local function fit()
+							if pending then
+								return
+							end
+							pending = true
+							task.defer(function()
+								pending = false
+								fitLyricRows(list, entries, inset)
+							end)
+						end
+						list:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
+						return fit
+					end
+					-- (the macOS style's rows; the list has 12 px either side)
+					local lyricEntries = {}
+					local refitLyrics = keepFitted(lyricsList, lyricEntries, 24)
 
 					-- ---- Masters lyrics: the same lyrics, Masters' look ----
 					-- (Music's "Masters lyrics" style) Lines in Inter that light up as
@@ -9289,6 +10478,8 @@ local function createMacDesktop(session)
 						PaddingTop = UDim.new(0, 60), PaddingBottom = UDim.new(0, 260), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = mList,
 					})
 					local mRows = {}
+					local mEntries = {}
+					local refitM = keepFitted(mList, mEntries, 20)
 					-- (the corners the colour field drifts between, and when the list
 					-- may scroll itself again after you've scrolled it)
 					local SPOTS = {Vector2.new(0, 0), Vector2.new(1, 0), Vector2.new(0.5, 0.5), Vector2.new(1, 1), Vector2.new(0, 1), Vector2.new(0.5, 0.5)}
@@ -9306,6 +10497,7 @@ local function createMacDesktop(session)
 							end
 						end
 						table.clear(mRows)
+						table.clear(mEntries)
 					end
 
 					local function mBuild(lyrics)
@@ -9318,9 +10510,10 @@ local function createMacDesktop(session)
 						end
 						for i, line in ipairs(lyrics.lines) do
 							if line.gap then
-								-- A break (only long ones: short pauses just pass)
+								-- A break (2 s or more, the shortest Lyric Studio's Clean Up
+								-- makes; shorter pauses just pass)
 								local length = (line.finish or 0) - (line.start or 0)
-								if lyrics.synced and line.start and length > 5 and length < math.huge then
+								if lyrics.synced and line.start and length >= 2 and length < math.huge then
 									local gap = macNew("Frame", {
 										Size = UDim2.new(1, 0, 0, 0), BackgroundTransparency = 1, ClipsDescendants = true, LayoutOrder = i, Parent = mList,
 									})
@@ -9345,7 +10538,7 @@ local function createMacDesktop(session)
 								end
 							elseif lyrics.synced and line.start then
 								local row = macButton(mList, {
-									Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = i,
+									Size = UDim2.new(1, 0, 0, 46), LayoutOrder = i,
 									BackgroundColor3 = white, BackgroundTransparency = 1, Text = line.text, TextWrapped = true,
 									TextXAlignment = Enum.TextXAlignment.Left, FontFace = bold, TextSize = 26, TextColor3 = white,
 									TextTransparency = 0.9,
@@ -9370,11 +10563,12 @@ local function createMacDesktop(session)
 									end
 								end)
 								table.insert(mRows, {item = row, start = line.start, finish = line.finish})
+								table.insert(mEntries, {row, 24, 20})
 							else
-								macLabel(mList, line.text, 20, Enum.FontWeight.Bold, white, {
-									Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
+								table.insert(mEntries, {macLabel(mList, line.text, 20, Enum.FontWeight.Bold, white, {
+									Size = UDim2.new(1, 0, 0, 26), TextWrapped = true,
 									LayoutOrder = i, FontFace = bold, TextTransparency = 0.1,
-								})
+								}), 0, 0})
 							end
 						end
 						if lyrics.credit then
@@ -9384,15 +10578,20 @@ local function createMacDesktop(session)
 							})
 						end
 						mList.CanvasPosition = Vector2.zero
+						refitM()
 					end
 
-					-- The colour field: the song's (or its category's) picture, else its colour
+					-- The colour field: the song's (or its category's) listening image or
+					-- picture, else its colour
 					local function mPaintBackground()
 						local node = if current and current.category and current.category.parent then current.category else nil
 						mField.Image = ""
 						mField.BackgroundTransparency = 0
 						mField.BackgroundColor3 = if node then node.color else PINK
-						if current and current.image ~= nil and current.category then
+						local art, artFolder = listeningOf(current)
+						if art ~= nil and macSettings.listeningImages ~= false then
+							showImage(mField, art, artFolder)
+						elseif current and current.image ~= nil and current.category then
 							showImage(mField, current.image, current.category.path)
 						elseif node and node.image ~= nil then
 							showImage(mField, node.image, node.path)
@@ -9480,6 +10679,24 @@ local function createMacDesktop(session)
 						local node = if current and current.category and current.category.parent then current.category else nil
 						local color = if node then node.color else PINK
 						lyricsGradient.Color = ColorSequence.new(color:Lerp(black, 0.3), color:Lerp(black, 0.74))
+						-- (its listening image, or its category's, in both lyrics styles: over
+						-- Masters lyrics' moving background, which is made from it too;
+						-- unless Listening Images is switched off)
+						lyricsArt.Visible = false
+						lyricsArt.Image = ""
+						-- (in Masters lyrics it goes inside the glow, so it brightens and
+						-- dims with the music, under the moving grain)
+						local inMasters = mastersStyle()
+						lyricsArt.Parent = if inMasters then mGlow else lyricsPanel
+						lyricsArtShade.Parent = lyricsArt.Parent
+						lyricsArt.ZIndex = if inMasters then 2 else 1
+						lyricsArtShade.ZIndex = lyricsArt.ZIndex
+						-- (the glow already darkens it, between 30 % and full brightness)
+						lyricsArtShade.BackgroundTransparency = if inMasters then 1 else 0.45
+						local art, artFolder = listeningOf(current)
+						if art ~= nil and macSettings.listeningImages ~= false then
+							showImage(lyricsArt, art, artFolder)
+						end
 						lyricsInfo:ClearAllChildren()
 						local cover = makeCover(lyricsInfo, node, 200, 12, {Position = UDim2.fromOffset(0, 0)}, current)
 						-- (Masters lyrics: the cover breathes, and the background is made from it)
@@ -9503,6 +10720,7 @@ local function createMacDesktop(session)
 							end
 						end
 						table.clear(shownLyrics.rows)
+						table.clear(lyricEntries)
 						shownLyrics.lyrics = nil
 						shownLyrics.active = 0
 						mClear()
@@ -9518,7 +10736,7 @@ local function createMacDesktop(session)
 						end
 						for i, line in ipairs(lyrics.lines) do
 							local row = macButton(lyricsList, {
-								Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = i,
+								Size = UDim2.new(1, 0, 0, 30), LayoutOrder = i,
 								Text = if line.gap then (if lyrics.synced then "•  •  •" else "") else line.text,
 								TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, FontFace = macFont(Enum.FontWeight.Bold),
 								TextSize = if line.gap then (if lyrics.synced then 20 else 6) else 24, TextColor3 = white,
@@ -9533,6 +10751,7 @@ local function createMacDesktop(session)
 								end
 							end)
 							shownLyrics.rows[i] = row
+							table.insert(lyricEntries, {row, 0, 0})
 						end
 						if lyrics.credit then
 							macLabel(lyricsList, lyrics.credit, 12, Enum.FontWeight.Medium, white, {
@@ -9541,6 +10760,7 @@ local function createMacDesktop(session)
 							})
 						end
 						lyricsList.CanvasPosition = Vector2.zero
+						refitLyrics()
 					end
 
 					-- Shows the playing song's lyrics (or why there are none)
@@ -10171,6 +11391,24 @@ local function createMacDesktop(session)
 							end
 						end)
 					end
+					-- Listening Images: macOS's setting (Masters' Settings > Extras has it too)
+					local listeningBridge = macMasters.bridge()
+					local function listeningChanged()
+						if not win.closed then
+							paintLyricsInfo()
+						end
+					end
+					table.insert(listeningBridge.listeners, listeningChanged)
+					table.insert(win.cleanup, function()
+						local at = table.find(listeningBridge.listeners, listeningChanged)
+						if at then
+							table.remove(listeningBridge.listeners, at)
+						end
+					end)
+					listeningRow.MouseButton1Click:Connect(function()
+						closeStyleMenu()
+						listeningBridge.setListening(macSettings.listeningImages == false)
+					end)
 					function applyStyle(key)
 						if macSettings.musicMode ~= key then
 							macSettings.musicMode = key
@@ -10307,13 +11545,23 @@ local function createMacDesktop(session)
 				return lines
 			end
 			-- Each line stays up until the next starts, breaks of 6 s or more get a
-			-- blank line, and the credits (if any) come last
+			-- blank line (Music shows ••• there), and so do breaks of 2 s or more
+			-- after a line marked breakAfter (Clean Up marks instrumental parts)
+			-- and an intro of 3 s or more before the first line. The credits (if
+			-- any) come last.
 			local function buildDocument(lines, old)
 				local items = {}
+				if lines[1] and lines[1].start >= 3 then
+					table.insert(items, {text = "", start = 0, finish = lines[1].start, gap = true})
+				end
 				for i, line in ipairs(lines) do
 					table.insert(items, line)
 					local nextLine = lines[i + 1]
-					if nextLine and nextLine.start - line.finish >= 6 then
+					local pause = if nextLine then nextLine.start - line.finish else 0
+					local sung = line.sungUntil or line.finish
+					if nextLine and pause < 6 and line.breakAfter and nextLine.start - sung >= 2 then
+						table.insert(items, {text = "", start = sung, finish = nextLine.start, gap = true})
+					elseif nextLine and pause >= 6 then
 						table.insert(items, {text = "", start = line.finish, finish = nextLine.start, gap = true})
 					end
 				end
@@ -10356,26 +11604,30 @@ local function createMacDesktop(session)
 			end
 
 			-- ---- Auto-Sync: Groq's Whisper ----
-			local function groqWords(key, path)
-				local okRead, data = pcall(readfile, path)
-				if not okRead or type(data) ~= "string" then
-					return nil, "The song couldn't be read."
-				end
-				if #data > GROQ_LIMIT then
-					return nil, string.format("Groq takes songs up to 24 MB, and this one is %.1f MB.", #data / 1048576)
-				end
+			-- Groq names the language it heard; it takes the code back
+			local LANGUAGE_CODES = {
+				english = "en", spanish = "es", french = "fr", german = "de", italian = "it", portuguese = "pt", dutch = "nl",
+				russian = "ru", ukrainian = "uk", polish = "pl", czech = "cs", romanian = "ro", hungarian = "hu", greek = "el",
+				turkish = "tr", arabic = "ar", hebrew = "he", hindi = "hi", japanese = "ja", korean = "ko", chinese = "zh",
+				indonesian = "id", malay = "ms", tagalog = "tl", vietnamese = "vi", thai = "th", swedish = "sv",
+				norwegian = "no", danish = "da", finnish = "fi",
+			}
+			-- Sends audio to Groq (in `language` if given). Returns its answer
+			-- (words and segments), or nil, why and the HTTP status.
+			local function groqListen(key, data, name, kind, language)
 				local boundary = "macOSLyricStudio" .. HttpService:GenerateGUID(false):gsub("%-", "")
 				local parts = {}
-				local function field(name, value)
-					table.insert(parts, "--" .. boundary .. "\r\nContent-Disposition: form-data; name=\"" .. name .. "\"\r\n\r\n" .. value .. "\r\n")
+				local function field(fieldName, value)
+					table.insert(parts, "--" .. boundary .. "\r\nContent-Disposition: form-data; name=\"" .. fieldName .. "\"\r\n\r\n" .. value .. "\r\n")
 				end
 				field("model", "whisper-large-v3-turbo")
 				field("response_format", "verbose_json")
 				field("timestamp_granularities[]", "word")
 				field("timestamp_granularities[]", "segment")
 				field("temperature", "0")
-				local name = (path:match("([^/]+)$") or "song.mp3"):gsub('"', "")
-				local kind = ({mp3 = "audio/mpeg", ogg = "audio/ogg", wav = "audio/wav"})[macExtension(path)] or "application/octet-stream"
+				if language then
+					field("language", language)
+				end
 				table.insert(parts, "--" .. boundary .. "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" .. name .. "\"\r\nContent-Type: " .. kind .. "\r\n\r\n")
 				table.insert(parts, data)
 				table.insert(parts, "\r\n--" .. boundary .. "--\r\n")
@@ -10384,33 +11636,402 @@ local function createMacDesktop(session)
 					Headers = {Authorization = "Bearer " .. key, ["Content-Type"] = "multipart/form-data; boundary=" .. boundary},
 				})
 				if not response then
-					return nil, problem
+					return nil, problem, 0
 				end
 				local status = tonumber(response.StatusCode) or 0
 				local result = decode(response.Body)
-				if status ~= 200 then
+				if status ~= 200 or type(result) ~= "table" then
 					local detail = if type(result) == "table" and type(result.error) == "table" then tostring(result.error.message or "") else ""
 					if status == 401 then
-						return nil, "Groq didn't accept the key. Check you copied all of it."
+						return nil, "Groq didn't accept the key. Check you copied all of it.", status
 					elseif status == 413 then
-						return nil, "The song is too big for Groq."
+						return nil, "The song is too big for Groq.", status
 					elseif status == 429 then
-						return nil, "Groq says to slow down. Try again in a minute."
+						return nil, "Groq says to slow down. Try again in a minute.", status
 					end
-					return nil, string.format("Groq answered %d%s", status, if detail ~= "" then ": " .. detail else ".")
+					return nil, string.format("Groq answered %d%s", status, if detail ~= "" then ": " .. detail else "."), status
+				end
+				return result
+			end
+			-- What Whisper writes when it hears music or quiet instead of singing
+			local NOT_SUNG = {}
+			for _, phrase in ipairs({"thank you", "thanks for watching", "thank you for watching", "thanks for listening", "subscribe", "please subscribe",
+				"like and subscribe", "bye", "bye bye", "goodbye", "you", "the end", "amen", "music", "outro", "intro", "silence", "applause",
+				"instrumental", "copyright", "all rights reserved"}) do
+				NOT_SUNG[phrase] = true
+			end
+			-- The words in Groq's answer, `offset` seconds later. With `vet`, words
+			-- from a stretch that sounds like Whisper guessing at the quiet are left out.
+			local function heardWords(result, offset, vet)
+				local segments = if type(result.segments) == "table" then result.segments else {}
+				local heard = if type(result.words) == "table" then result.words else {}
+				local function segmentAt(middle)
+					for _, segment in ipairs(segments) do
+						local from, to = tonumber(segment.start), tonumber(segment["end"])
+						if from and to and middle >= from - 0.1 and middle <= to + 0.1 then
+							return segment, to - from
+						end
+					end
+					return nil, 0
+				end
+				local counts = {}
+				for _, word in ipairs(if vet then heard else {}) do
+					local start, finish = tonumber(word.start), tonumber(word["end"])
+					local segment = if start and finish then segmentAt((start + finish) / 2) else nil
+					if segment then
+						counts[segment] = (counts[segment] or 0) + 1
+					end
+				end
+				local function believable(middle)
+					local segment, length = segmentAt(middle)
+					if not segment then
+						return true
+					end
+					local quiet, sure = tonumber(segment.no_speech_prob) or 0, tonumber(segment.avg_logprob) or 0
+					local said = tostring(segment.text or ""):lower():gsub("[^%w%s']", ""):match("^%s*(.-)%s*$")
+					-- (a word or two stretched over a long run of music is a guess too)
+					local sparse = length > 6 and (counts[segment] or 0) * 4 < length
+					return sure >= -1 and not (quiet > 0.6 and sure < -0.6) and not sparse and said ~= "" and not NOT_SUNG[said]
 				end
 				local words = {}
-				for _, word in ipairs(type(result) == "table" and result.words or {}) do
+				for _, word in ipairs(heard) do
 					local text = tostring(word.word or ""):match("^%s*(.-)%s*$")
 					local start, finish = tonumber(word.start), tonumber(word["end"])
-					if text ~= "" and text:match("[%w\128-\255]") and start and finish then
-						table.insert(words, {text = text, start = start, finish = math.max(finish, start)})
+					if text ~= "" and text:match("[%w\128-\255]") and start and finish and (not vet or believable((start + finish) / 2)) then
+						table.insert(words, {text = text, start = start + offset, finish = math.max(finish, start) + offset})
+					end
+				end
+				return words
+			end
+
+			-- ---- Auto-Sync's second listen ----
+			-- Whisper sometimes skips a whole sung part (a voice under loud music can
+			-- sound like nobody singing) and leaves a hole with no words. As in the
+			-- PC's Lyric Studio, each hole of 6 s or more (the ones that would show
+			-- as ♪ instrumental) gets listened to again on its own: that stretch of
+			-- the MP3, cut at frame edges with a second either side, goes back to
+			-- Groq, and the words it hears inside the hole are added. At most
+			-- HOLE_LIMIT listens a song (Groq's free tier allows 20 a minute).
+			local HOLE_MIN, HOLE_PAD, HOLE_PIECE, HOLE_LIMIT = 6, 1, 25, 12
+			local MP3_KBPS = {
+				[3] = {32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320},
+				[2] = {8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160},
+			}
+			local MP3_RATES = {[3] = {44100, 48000, 32000}, [2] = {22050, 24000, 16000}, [0] = {11025, 12000, 8000}}
+			-- The MP3 frame header at `at`: the frame's size in bytes and its length in seconds
+			local function mp3Header(data, at)
+				local a, b, c = string.byte(data, at, at + 2)
+				if not c or a ~= 0xFF or bit32.band(b, 0xE0) ~= 0xE0 then
+					return nil
+				end
+				local version, layer = bit32.extract(b, 3, 2), bit32.extract(b, 1, 2)
+				local kbpsIndex, rateIndex = bit32.extract(c, 4, 4), bit32.extract(c, 2, 2)
+				if version == 1 or layer ~= 1 or kbpsIndex == 0 or kbpsIndex == 15 or rateIndex == 3 then
+					return nil
+				end
+				local mpeg1 = version == 3
+				local rate = MP3_RATES[version][rateIndex + 1]
+				local size = ((if mpeg1 then 144000 else 72000) * MP3_KBPS[if mpeg1 then 3 else 2][kbpsIndex]) // rate + bit32.extract(c, 1, 1)
+				return size, (if mpeg1 then 1152 else 576) / rate
+			end
+			-- Where each frame of an MP3 starts and ends, and when it plays
+			local function mp3Frames(data)
+				local at = 1
+				if data:sub(1, 3) == "ID3" and #data >= 10 then
+					local s1, s2, s3, s4 = string.byte(data, 7, 10)
+					at = 11 + s1 * 2097152 + s2 * 16384 + s3 * 128 + s4 + (if bit32.band(string.byte(data, 6), 0x10) ~= 0 then 10 else 0)
+				end
+				local frames = {starts = {}, ends = {}, times = {}, length = 0}
+				local first, synced = true, false
+				while at + 3 <= #data do
+					local size, length = mp3Header(data, at)
+					-- (after junk, a header only counts if another follows it)
+					if size and (synced or mp3Header(data, at + size)) then
+						local head = if first then data:sub(at, at + math.min(size, 64) - 1) else nil
+						first, synced = false, true
+						if not (head and (head:find("Xing", 5, true) or head:find("Info", 5, true))) then
+							-- (the encoder's info frame plays nothing, so it's left out)
+							table.insert(frames.starts, at)
+							table.insert(frames.ends, math.min(at + size - 1, #data))
+							table.insert(frames.times, frames.length)
+							frames.length += length
+						end
+						at += size
+					else
+						synced = false
+						at = string.find(data, "\255", at + 1, true) or #data + 1
+					end
+				end
+				return if #frames.starts > 0 then frames else nil
+			end
+			-- The MP3 from `from` to `to` seconds in whole frames, and when that starts
+			local function mp3Piece(data, frames, from, to)
+				local first, last = 1, #frames.times
+				for i, time in ipairs(frames.times) do
+					if time <= from then
+						first = i
+					end
+					if time < to then
+						last = i
+					end
+				end
+				return data:sub(frames.starts[first], frames.ends[last]), frames.times[first]
+			end
+			-- Stretches of HOLE_MIN s or more that no word covers, in pieces short
+			-- enough for Whisper to hear in one go. Each knows the word that ends
+			-- just before it (`after`, nil at the start of the song).
+			local function holesIn(words, length)
+				-- (by time: Groq's own order sometimes steps back a little)
+				local sorted = table.clone(words)
+				table.sort(sorted, function(a, b)
+					return a.start < b.start
+				end)
+				local holes = {}
+				local function add(from, to, after)
+					if to - from >= HOLE_MIN then
+						local count = math.ceil((to - from) / HOLE_PIECE)
+						for i = 1, count do
+							table.insert(holes, {from = from + (to - from) * (i - 1) / count, to = from + (to - from) * i / count, after = after})
+						end
+					end
+				end
+				local reach, last = 0, nil
+				for _, word in ipairs(sorted) do
+					add(reach, word.start, last)
+					if word.finish > reach then
+						reach, last = word.finish, word
+					end
+				end
+				add(reach, length, last)
+				return holes
+			end
+			local function clock(seconds)
+				return string.format("%d:%02d", seconds // 60, math.floor(seconds % 60))
+			end
+			-- Puts words heard on a second listen into the hole they came from:
+			-- after the word before it, and after any found there already. The
+			-- rest keep Groq's order. Skips a word heard twice (once per listen).
+			-- Returns how many went in.
+			local function addToHole(words, hole, more, added)
+				if #more == 0 then
+					return 0
+				end
+				local at = if hole.after then (table.find(words, hole.after) or #words) + 1 else 1
+				while words[at] and added[words[at]] and words[at].start <= more[1].start do
+					at += 1
+				end
+				local count = 0
+				for _, word in ipairs(more) do
+					local function same(near)
+						return near ~= nil and normal(near.text) == normal(word.text) and math.abs(near.start - word.start) < 0.25
+					end
+					-- (a word lying mostly on top of one already heard is that word again,
+					-- like "Doctor" over "Dr.")
+					local onTop = false
+					local length = math.max(word.finish - word.start, 0.05)
+					for _, heard in ipairs(words) do
+						onTop = onTop or (not added[heard] and math.min(word.finish, heard.finish) - math.max(word.start, heard.start) > length / 2)
+					end
+					if not (onTop or same(words[at - 1]) or same(words[at])) then
+						table.insert(words, at, word)
+						added[word] = true
+						at += 1
+						count += 1
+					end
+				end
+				return count
+			end
+			-- A Roblox sound's audio, downloaded once into coolui_assets/sound_cache,
+			-- so Auto-Sync can send it to Groq like a song's file. Returns its
+			-- path, or nil and why.
+			local SOUND_CACHE = MACOS_FOLDER .. "/sound_cache"
+			local function soundAudioFile(id)
+				for _, extension in ipairs({"ogg", "mp3", "wav"}) do
+					local path = SOUND_CACHE .. "/" .. id .. "." .. extension
+					if fileExists(path) then
+						return path
+					end
+				end
+				local response = web({Url = "https://assetdelivery.roblox.com/v1/asset/?id=" .. id, Method = "GET"})
+				local code = response and tonumber(response.StatusCode)
+				local data = response and response.Body
+				if code ~= 200 or type(data) ~= "string" or #data < 1000 then
+					return nil, "Roblox wouldn't hand over that sound's audio" .. (if code then " (error " .. code .. ")" else "") .. "."
+				end
+				local extension = if data:sub(1, 4) == "OggS" then "ogg"
+					elseif data:sub(1, 3) == "ID3" or data:byte(1) == 255 then "mp3"
+					elseif data:sub(1, 4) == "RIFF" then "wav"
+					else nil
+				if not extension then
+					return nil, "That sound's audio is in a format Auto-Sync can't send."
+				end
+				local path = SOUND_CACHE .. "/" .. id .. "." .. extension
+				local ok, problem = pcall(function()
+					if not isfolder(MACOS_FOLDER) then
+						makefolder(MACOS_FOLDER)
+					end
+					if not isfolder(SOUND_CACHE) then
+						makefolder(SOUND_CACHE)
+					end
+					writefile(path, data)
+				end)
+				if not ok then
+					return nil, "The sound couldn't be saved: " .. tostring(problem)
+				end
+				return path
+			end
+			-- Where each page of an Ogg Vorbis file (Roblox's own sounds) starts
+			-- and ends and when it plays, like mp3Frames; `header` is the pages
+			-- every piece needs first (the stream's setup)
+			local function oggFrames(data)
+				local rate = nil
+				local frames = {starts = {}, ends = {}, times = {}, length = 0, header = nil}
+				local at, headerEnd, last = 1, nil, 0
+				while at + 27 <= #data and data:sub(at, at + 3) == "OggS" do
+					local segments = data:byte(at + 26)
+					local size = 27 + segments
+					for i = 1, segments do
+						size += data:byte(at + 26 + i)
+					end
+					local granule = 0
+					for i = 7, 0, -1 do
+						granule = granule * 256 + data:byte(at + 6 + i)
+					end
+					if not rate then
+						local vorbis = data:find("\1vorbis", at + 27, true)
+						if vorbis and vorbis < at + size then
+							rate = string.unpack("<I4", data, vorbis + 12)
+						end
+					end
+					if granule == 0 or granule >= 2 ^ 63 then
+						-- (the setup pages, and pages where no sound ends)
+						if #frames.starts == 0 then
+							headerEnd = at + size - 1
+						end
+					elseif rate and rate > 0 then
+						table.insert(frames.starts, at)
+						table.insert(frames.ends, at + size - 1)
+						table.insert(frames.times, last / rate)
+						last = granule
+					end
+					at += size
+				end
+				if not rate or not headerEnd or #frames.starts == 0 then
+					return nil
+				end
+				frames.header = data:sub(1, headerEnd)
+				frames.length = last / rate
+				return frames
+			end
+
+			-- Auto-Sync's listening: the whole song, then each hole again on its own.
+			-- Returns the words and {again = words the second listens added, left =
+			-- holes they couldn't get to}, or nil and why. report(text) tells the user.
+			local function listenToSong(key, path, report)
+				local okRead, data = pcall(readfile, path)
+				if not okRead or type(data) ~= "string" then
+					return nil, "The song couldn't be read."
+				end
+				if #data > GROQ_LIMIT then
+					return nil, string.format("Groq takes songs up to 24 MB, and this one is %.1f MB.", #data / 1048576)
+				end
+				local name = (path:match("([^/]+)$") or "song.mp3"):gsub('"', "")
+				local extension = macExtension(path)
+				local kind = ({mp3 = "audio/mpeg", ogg = "audio/ogg", wav = "audio/wav"})[extension] or "application/octet-stream"
+				report("Listening… (about half a minute)")
+				local result, problem = groqListen(key, data, name, kind)
+				if not result then
+					return nil, problem
+				end
+				local words = heardWords(result, 0, false)
+				local second = {again = 0, left = 0}
+				local frames = if extension == "mp3" then mp3Frames(data) elseif extension == "ogg" then oggFrames(data) else nil
+				-- (a short piece on its own can sound like another language, so it
+				-- gets the song's)
+				local language = LANGUAGE_CODES[tostring(result.language or ""):lower()]
+				local tried, added, asked, limited = {}, {}, 0, false
+				-- Round after round: Whisper often hears the start of a piece and then
+				-- stops, so what's still a hole gets its own listen, until a round
+				-- adds nothing (or HOLE_LIMIT listens). A hole isn't sent again if
+				-- half of it was listened to already with nothing found, or if it's
+				-- most of a piece listened to already (a long hole's pieces shift a
+				-- little between rounds): it would sound the same.
+				local function heardBefore(hole)
+					local length = hole.to - hole.from
+					local quiet = {}
+					for _, old in ipairs(tried) do
+						if old.found == 0 and math.min(old.to, hole.to) > math.max(old.from, hole.from) then
+							table.insert(quiet, {math.max(old.from, hole.from), math.min(old.to, hole.to)})
+						end
+					end
+					table.sort(quiet, function(a, b)
+						return a[1] < b[1]
+					end)
+					local covered, reach = 0, hole.from
+					for _, part in ipairs(quiet) do
+						local from = math.max(part[1], reach)
+						if part[2] > from then
+							covered, reach = covered + part[2] - from, part[2]
+						end
+					end
+					if covered >= length / 2 then
+						return true
+					end
+					for _, old in ipairs(tried) do
+						if math.min(old.to, hole.to) - math.max(old.from, hole.from) >= length * 0.8 and length > (old.to - old.from) * 0.75 then
+							return true
+						end
+					end
+					return false
+				end
+				while frames and not limited do
+					local fresh = {}
+					for _, hole in ipairs(holesIn(words, frames.length)) do
+						if not heardBefore(hole) then
+							table.insert(fresh, hole)
+						end
+					end
+					local before = second.again
+					for index, hole in ipairs(fresh) do
+						if asked >= HOLE_LIMIT then
+							second.left += #fresh - index + 1
+							limited = true
+							break
+						end
+						asked += 1
+						hole.found = 0
+						table.insert(tried, hole)
+						report(string.format("Whisper heard nothing at %s–%s, so it's listening to that part again…", clock(hole.from), clock(hole.to)))
+						local piece, startsAt = mp3Piece(data, frames, hole.from - HOLE_PAD, hole.to + HOLE_PAD)
+						if frames.header then
+							piece = frames.header .. piece
+						end
+						local again, _, status = groqListen(key, piece, if extension == "ogg" then "part.ogg" else "part.mp3", kind, language)
+						if again then
+							local inside = {}
+							for _, word in ipairs(heardWords(again, startsAt, true)) do
+								local middle = (word.start + word.finish) / 2
+								if middle > hole.from - 0.1 and middle < hole.to + 0.1 then
+									table.insert(inside, word)
+								end
+							end
+							hole.found = addToHole(words, hole, inside, added)
+							second.again += hole.found
+						elseif status == 429 then
+							-- (Groq's free limit: what's heard so far is kept)
+							second.left += #fresh - index + 1
+							limited = true
+							break
+						end
+					end
+					if second.again == before then
+						break
 					end
 				end
 				if #words == 0 then
 					return nil, "Groq didn't hear any words in this song."
 				end
-				return words
+				return words, second
 			end
 
 			-- ---- Clean Up: Claude ----
@@ -10432,6 +12053,12 @@ Words:
 - A line's text is its own words (corrected), never words taken from another part of the song.
 - Leave out words that clearly aren't sung (Whisper hallucinations in silence, like "Thank you for watching", or noise transcribed as words) by not including them in any line. Otherwise use every word, in order, with no line overlapping another.
 
+Instrumental breaks:
+- While only music plays, the display shows ••• instead of a line. Set instrumental_after on a line when the singing stops after it for a while before the next line (a solo, a beat drop, the music between a verse and the chorus). Without it, that line stays on screen through the break.
+- Judge it from the word times: usually 3 s or more with no words, at a natural break in the song. Not for a breath between two lines of the same verse.
+- Breaks of 6 s or more always get •••, and so does an intro of 3 s or more before the first line, so marking those is optional. The current lines show the breaks there are now.
+- Words Whisper invented over an instrumental part (see above) are left out, which opens the break up; mark it on the line before.
+
 If the user adds a note, follow it; it overrides these defaults.
 
 In "notes", say in one or two short sentences what you changed.]]
@@ -10442,8 +12069,11 @@ In "notes", say in one or two short sentences what you changed.]]
 						type = "array",
 						items = {
 							type = "object",
-							properties = {text = {type = "string"}, first_word = {type = "integer"}, last_word = {type = "integer"}},
-							required = {"text", "first_word", "last_word"},
+							properties = {
+								text = {type = "string"}, first_word = {type = "integer"}, last_word = {type = "integer"},
+								instrumental_after = {type = "boolean"},
+							},
+							required = {"text", "first_word", "last_word", "instrumental_after"},
 							additionalProperties = false,
 						},
 					},
@@ -10492,7 +12122,7 @@ In "notes", say in one or two short sentences what you changed.]]
 							local position = start
 							for _, token in ipairs(tokens) do
 								local span = (finish - start) * math.max(1, #token) / math.max(1, total)
-								table.insert(words, {text = token, start = round3(position), finish = round3(position + span)})
+								table.insert(words, {text = token, start = round3(position), finish = round3(position + span), spread = true})
 								position += span
 							end
 						end
@@ -10508,14 +12138,21 @@ In "notes", say in one or two short sentences what you changed.]]
 				local text = {}
 				table.insert(text, "Song: " .. (song.title or "unknown") .. (if song.artist and song.artist ~= "" then " by " .. song.artist else ""))
 				table.insert(text, "Words (number [start-end] word):")
+				local spread = false
 				for i, word in ipairs(words) do
 					table.insert(text, string.format("%d [%.2f-%.2f] %s", i - 1, word.start, word.finish, word.text))
+					spread = spread or word.spread == true
+				end
+				if spread then
+					table.insert(text, "(Some lines were typed or loaded rather than heard, so their words are spread evenly over the time the line is on screen. A line on screen much longer than its words take to sing is likely followed by a break.)")
 				end
 				table.insert(text, "")
 				table.insert(text, "Current lines ([start-end] text):")
 				for _, entry in ipairs(doc.Lyrics) do
 					if isLyric(entry) then
 						table.insert(text, string.format("[%.2f-%.2f] %s", tonumber(entry.TimeStart) or 0, tonumber(entry.TimeEnd) or 0, entry.Line))
+					elseif entry.Id ~= "CERTIFICATION" then
+						table.insert(text, string.format("[%.2f-%.2f] ••• (instrumental)", tonumber(entry.TimeStart) or 0, tonumber(entry.TimeEnd) or 0))
 					end
 				end
 				table.insert(text, "")
@@ -10570,7 +12207,11 @@ In "notes", say in one or two short sentences what you changed.]]
 							return nil, "Claude's lines didn't match the song's words, so nothing was changed."
 						end
 						previous = last
-						table.insert(lines, {text = lineText, start = words[first + 1].start, finish = words[last + 1].finish})
+						local start, lastWord = words[first + 1].start, words[last + 1]
+						-- (words spread over the line don't say when the singing stops:
+						-- about 0.45 s a word, erring long)
+						local sung = if lastWord.spread then math.min(lastWord.finish, start + 0.45 * (last - first + 1) + 0.5) else lastWord.finish
+						table.insert(lines, {text = lineText, start = start, finish = lastWord.finish, sungUntil = sung, breakAfter = item.instrumental_after == true})
 					end
 				end
 				if #lines == 0 then
@@ -10734,7 +12375,8 @@ In "notes", say in one or two short sentences what you changed.]]
 			-- The song's cover in info.json text (or the category's, with no
 			-- file): its "image" if it has one, else "cover" (the rest of the
 			-- file stays as it is, apart from spacing)
-			local function withCover(text, file, coverName)
+			-- (`field`: "listening" for a listening image; a cover otherwise)
+			local function withCover(text, file, coverName, field)
 				local root = readOrdered(text)
 				if not root or root.kind ~= "object" then
 					return nil, "its info.json isn't valid JSON"
@@ -10762,7 +12404,7 @@ In "notes", say in one or two short sentences what you changed.]]
 				if not entry then
 					return nil, "the song isn't in its info.json"
 				end
-				local key = if keyIndex(entry, "image") then "image" else "cover"
+				local key = if field then field elseif keyIndex(entry, "image") then "image" else "cover"
 				local index = keyIndex(entry, key)
 				local value = {kind = "raw", raw = quoted(coverName)}
 				if index then
@@ -10780,26 +12422,98 @@ In "notes", say in one or two short sentences what you changed.]]
 
 			-- ---- Covers: the square of a picture you choose, as a PNG ----
 			local COVER_SIZE = 512
+			-- A PNG's or JPEG's width and height, read from its header
+			local function imageSize(data)
+				if data:sub(1, 8) == "\137PNG\r\n\26\n" and #data >= 24 then
+					return string.unpack(">I4I4", data, 17)
+				elseif data:sub(1, 2) == "\255\216" then
+					local at = 3
+					while at + 8 <= #data do
+						if data:byte(at) ~= 255 then
+							return nil
+						end
+						local marker = data:byte(at + 1)
+						if marker == 255 then
+							at += 1
+						elseif marker == 0xD8 or marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7) then
+							at += 2
+						else
+							-- (a frame's header holds the size: SOF0-SOF15, but not DHT, JPG or DAC)
+							if marker >= 0xC0 and marker <= 0xCF and marker ~= 0xC4 and marker ~= 0xC8 and marker ~= 0xCC then
+								local height, width = string.unpack(">I2I2", data, at + 5)
+								return width, height
+							end
+							at += 2 + string.unpack(">I2", data, at + 2)
+						end
+					end
+				end
+				return nil
+			end
+			-- A picture file, opened: {path, data, width, height, pixels}. The
+			-- pixels (RGBA) are nil when Roblox can't open it for editing (over
+			-- 1024 pixels a side, or no room left for pictures, then `problem` says
+			-- which): it can still be shown and saved as it is, just not cropped.
+			-- Returns nil and why if it isn't a PNG or JPEG at all.
 			local function openPicture(path)
+				local okRead, data = pcall(readfile, path)
+				if not okRead or type(data) ~= "string" then
+					return nil, "it couldn't be read"
+				end
+				local width, height = imageSize(data)
+				if not width or width < 1 or height < 1 then
+					return nil, "it isn't a PNG or JPEG"
+				end
+				local picture = {path = path, data = data, width = width, height = height}
+				if width > 1024 or height > 1024 then
+					picture.problem = string.format("it's %d × %d, and Roblox only edits pictures up to 1024 a side", width, height)
+					return picture
+				end
 				local ok, image = pcall(function()
-					return AssetService:CreateEditableImageAsync(Content.fromUri(getcustomasset(path)))
+					return AssetService:CreateEditableImageAsync(Content.fromUri(macCustomAsset(path)))
 				end)
-				return if ok then image else nil
+				if ok and image then
+					-- (its pixels are kept and the picture let go at once: Roblox only
+					-- has room for so many open pictures)
+					picture.width, picture.height = image.Size.X, image.Size.Y
+					local okPixels, pixels = pcall(function()
+						return image:ReadPixelsBuffer(Vector2.zero, image.Size)
+					end)
+					picture.pixels = if okPixels then pixels else nil
+					picture.problem = if okPixels then nil else tostring(pixels)
+					image:Destroy()
+				else
+					picture.problem = "Roblox wouldn't open it (" .. tostring(image):gsub("^.-:%d+: ", "") .. ")"
+				end
+				return picture
+			end
+			-- A picture shrunk by the PC helper to fit `limit` pixels a side (a
+			-- WebP or GIF becomes a JPEG or PNG): its new file's path, or nil
+			local function shrinkPicture(path, data, limit)
+				local response = macHelper.request("image/fit?max=" .. limit, "POST", data)
+				local body = response and tonumber(response.StatusCode) == 200 and response.Body
+				if type(body) ~= "string" then
+					return nil
+				end
+				local kind = if body:sub(1, 4) == "\137PNG" then ".png" elseif body:sub(1, 3) == "\255\216\255" then ".jpg" else nil
+				local newPath = path:gsub("%.%w+$", "") .. "-fit" .. (kind or "")
+				if not kind or not pcall(writefile, newPath, body) then
+					return nil
+				end
+				return newPath
 			end
 			-- The square at (focusX, focusY) (0 to 1 along whichever side is
-			-- longer), shrunk to at most COVER_SIZE, as PNG bytes
-			local function squarePng(image, focusX, focusY)
-				local width, height = image.Size.X, image.Size.Y
+			-- longer) of an opened picture, shrunk to at most COVER_SIZE, as PNG bytes
+			local function squarePng(picture, focusX, focusY)
+				local width, height, pixels = picture.width, picture.height, picture.pixels
 				local side = math.min(width, height)
 				local left = math.floor((width - side) * focusX + 0.5)
 				local top = math.floor((height - side) * focusY + 0.5)
-				local pixels = image:ReadPixelsBuffer(Vector2.new(left, top), Vector2.new(side, side))
 				local size = math.min(COVER_SIZE, side)
 				local step = side / size
 				-- (see-through pixels keep an alpha channel; otherwise plain RGB)
 				local opaque = true
-				for i = 3, side * side * 4 - 1, 4 * 97 do
-					if buffer.readu8(pixels, i) < 255 then
+				for i = 0, side * side - 1, 97 do
+					if buffer.readu8(pixels, ((top + i // side) * width + left + i % side) * 4 + 3) < 255 then
 						opaque = false
 						break
 					end
@@ -10817,7 +12531,7 @@ In "notes", say in one or two short sentences what you changed.]]
 						local x1 = math.max(x0 + 1, math.floor((x + 1) * step))
 						local r, g, b, a, count = 0, 0, 0, 0, 0
 						for sy = y0, y1 - 1 do
-							local row = sy * side * 4
+							local row = ((top + sy) * width + left) * 4
 							for sx = x0, x1 - 1 do
 								local at = row + sx * 4
 								r += buffer.readu8(pixels, at)
@@ -10841,14 +12555,17 @@ In "notes", say in one or two short sentences what you changed.]]
 				end
 				return macMakePng(size, size, if opaque then 2 else 6, buffer.tostring(raw))
 			end
-			-- Lyric Studio names each cover it makes "<song> cover-<id>.png", so a
-			-- new crop is a new file (Roblox keeps showing a file's old picture)
-			local function madeCover(name, bare)
-				return name:lower():sub(1, #bare + 7) == bare:lower() .. " cover-" and name:lower():match(" cover%-%x+%.png$") ~= nil
+			-- Lyric Studio names each cover it makes "<song> cover-<id>.png" (or
+			-- .jpg, kept as it was), so a new crop is a new file (Roblox keeps
+			-- showing a file's old picture); listening images are
+			-- "<song> listening-<id>.<ext>"
+			local function madeCover(name, bare, kind)
+				kind = kind or "cover"
+				return name:lower():sub(1, #bare + #kind + 2) == bare:lower() .. " " .. kind .. "-" and name:lower():match(" " .. kind .. "%-%x+%.%a+$") ~= nil
 			end
-			-- (and a category's "cover-<id>.png")
-			local function madeCategoryCover(name)
-				return name:lower():match("^cover%-%x+%.png$") ~= nil
+			-- (and a category's "cover-<id>.png" or "listening-<id>.jpg")
+			local function madeCategoryCover(name, kind)
+				return name:lower():match("^" .. (kind or "cover") .. "%-%x+%.%a+$") ~= nil
 			end
 
 			-- ---- Finding covers online (iTunes and Deezer: no key needed) ----
@@ -10886,6 +12603,35 @@ In "notes", say in one or two short sentences what you changed.]]
 				for _, item in ipairs(type(deezer) == "table" and type(deezer.data) == "table" and deezer.data or {}) do
 					local album = type(item) == "table" and type(item.album) == "table" and item.album or {}
 					add(album.title or item.title, type(item.artist) == "table" and item.artist.name or "", album.cover_medium, album.cover_xl or album.cover_big)
+				end
+				return found
+			end
+			-- Up to 24 pictures from a web image search (Bing's, no key needed),
+			-- for songs that have no album: {title, artist (the site), small, large}.
+			-- `large` is the picture itself, `small` Bing's copy (always a JPEG).
+			local function findWebPictures(query)
+				local response = web({
+					Url = "https://www.bing.com/images/async?first=0&count=35&mmasync=1&q=" .. searchText(query), Method = "GET",
+					Headers = {["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"},
+				})
+				local found = {}
+				if not response or tonumber(response.StatusCode) ~= 200 or type(response.Body) ~= "string" then
+					return found
+				end
+				local function unescape(text)
+					return (text:gsub("&quot;", '"'):gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&#39;", "'"):gsub("&amp;", "&"))
+				end
+				local seen = {}
+				for blob in response.Body:gmatch('%sm="({.-})"') do
+					local item = decode(unescape(blob))
+					if type(item) == "table" and type(item.turl) == "string" and type(item.murl) == "string" and not seen[item.murl] and #found < 24 then
+						seen[item.murl] = true
+						local site = type(item.purl) == "string" and item.purl:match("^https?://([^/]+)") or ""
+						table.insert(found, {
+							title = unescape(tostring(item.t or "")):gsub("</?[^>]+>", ""), artist = site:gsub("^www%.", ""),
+							small = item.turl, large = item.murl, web = true,
+						})
+					end
 				end
 				return found
 			end
@@ -11141,7 +12887,8 @@ In "notes", say in one or two short sentences what you changed.]]
 					})
 					macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2), Parent = songList})
 					macNew("UIPadding", {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), Parent = songList})
-					local openButton = chip(sidebar, "Open File…", {Position = UDim2.new(0, 10, 1, -76), Size = UDim2.new(1, -20, 0, 32), ZIndex = 3}, true)
+					local openButton = chip(sidebar, "Open File…", {Position = UDim2.new(0, 10, 1, -76), Size = UDim2.new(0.5, -13, 0, 32), ZIndex = 3}, true)
+					local soundButton = chip(sidebar, "Sound ID…", {Position = UDim2.new(0.5, 3, 1, -76), Size = UDim2.new(0.5, -13, 0, 32), ZIndex = 3}, true)
 					local reloadButton = chip(sidebar, "Reload Songs", {Position = UDim2.new(0, 10, 1, -40), Size = UDim2.new(1, -20, 0, 30), ZIndex = 3})
 
 					-- ---- The header: cover, title, buttons ----
@@ -11169,7 +12916,7 @@ In "notes", say in one or two short sentences what you changed.]]
 					local coverChip = chip(actions, "Cover", {LayoutOrder = 0, ZIndex = 3})
 					local syncButton = chip(actions, "Auto-Sync", {LayoutOrder = 1, ZIndex = 3})
 					local cleanButton = chip(actions, "✨ Clean Up", {LayoutOrder = 2, ZIndex = 3})
-					local saveButton = chip(actions, "Save", {LayoutOrder = 3, ZIndex = 3}, true)
+					local saveButton, saveLabel = chip(actions, "Save", {LayoutOrder = 3, ZIndex = 3}, true)
 					local uploadButton = chip(actions, "Upload", {LayoutOrder = 4, ZIndex = 3, Visible = isOwner})
 
 					-- ---- Playing it ----
@@ -11207,6 +12954,7 @@ In "notes", say in one or two short sentences what you changed.]]
 					local laterButton = chip(tools, "+ 0.1 s", {LayoutOrder = 3, ZIndex = 3})
 					local stampButton = chip(tools, "Start Here", {LayoutOrder = 4, ZIndex = 3})
 					local undoButton = chip(tools, "Undo Clean Up", {LayoutOrder = 5, ZIndex = 3, Visible = false})
+					local revertButton = chip(tools, "Revert", {LayoutOrder = 6, ZIndex = 3, Visible = false})
 					macLabel(tools, "Click a time to jump there. Start Here sets the chosen line to start where the song is.", 12, Enum.FontWeight.Regular, C.inkSoft, {
 						Size = UDim2.new(1, -520, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 9, ZIndex = 3,
 					})
@@ -11214,13 +12962,17 @@ In "notes", say in one or two short sentences what you changed.]]
 					local function setStatus(text)
 						statusLabel.Text = text or ""
 					end
+					local scheduleSave -- (Autosave, further down)
 					local function markDirty()
 						state.dirty = true
-						saveButton:FindFirstChildOfClass("TextLabel").Text = "Save •"
+						saveLabel.Text = "Save •"
+						if scheduleSave then
+							scheduleSave()
+						end
 					end
 					local function markSaved()
 						state.dirty = false
-						saveButton:FindFirstChildOfClass("TextLabel").Text = "Save"
+						saveLabel.Text = "Save"
 					end
 
 					-- ---- Rows ----
@@ -11349,9 +13101,13 @@ In "notes", say in one or two short sentences what you changed.]]
 						macNew("UIPadding", {PaddingLeft = UDim.new(0, 20), PaddingRight = UDim.new(0, 20), PaddingTop = UDim.new(0, 18), PaddingBottom = UDim.new(0, 18), Parent = panel})
 						macLabel(panel, title, 17, Enum.FontWeight.Bold, C.ink, {Size = UDim2.new(1, 0, 0, 22), LayoutOrder = 1, ZIndex = 22})
 						if text then
-							macLabel(panel, text, 13, Enum.FontWeight.Regular, C.inkSoft, {
+							local label = macLabel(panel, text, 13, Enum.FontWeight.Regular, C.inkSoft, {
 								Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = 2, ZIndex = 22,
+								TextYAlignment = Enum.TextYAlignment.Top,
 							})
+							-- (a few pixels spare: under the desktop's scaling Roblox can size
+							-- wrapped text a hair short and then drop its last line)
+							macNew("UIPadding", {PaddingBottom = UDim.new(0, 4), Parent = label})
 						end
 						return panel
 					end
@@ -11466,15 +13222,19 @@ In "notes", say in one or two short sentences what you changed.]]
 							row.BackgroundTransparency = if state.song and state.song.path == path then 0.85 else 1
 						end
 					end
+					local save -- (Save, further down)
 					local function openSong(song)
-						if state.dirty and state.song and state.song.path ~= song.path then
-							setStatus("You have unsaved changes: Save first, or pick the song again to drop them.")
-							state.dirty = false
+						-- (changes not saved yet save themselves first)
+						if state.dirty and state.song and not save(true) then
 							return
 						end
 						sound:Stop()
 						state.song, state.doc, state.heard, state.before, state.selected, state.cleaned = song, loadDocument(song), nil, nil, nil, false
+						-- (what Revert goes back to)
+						state.opened, state.openedLyrics = HttpService:JSONDecode(HttpService:JSONEncode(state.doc)), song.lyrics
+						state.backedUp = false
 						undoButton.Visible = false
+						revertButton.Visible = false
 						markSaved()
 						titleLabel.Text = song.title
 						artistLabel.Text = if song.artist and song.artist ~= "" then song.artist .. "  ·  " .. song.category.title else song.category.title
@@ -11490,7 +13250,7 @@ In "notes", say in one or two short sentences what you changed.]]
 						if picture ~= nil then
 							showImage(coverImage, picture, song.category.path)
 						end
-						local okAsset, asset = pcall(getcustomasset, song.path)
+						local okAsset, asset = pcall(macSongAsset, song)
 						sound.SoundId = if okAsset then asset else ""
 						sound.TimePosition = 0
 						paintSongs()
@@ -11672,13 +13432,38 @@ In "notes", say in one or two short sentences what you changed.]]
 					end)
 
 					-- ---- Save ----
-					local function save()
+					-- The lyrics file as it was before this opening first wrote over it
+					-- goes to coolui_assets/lyric_backups (one per song), since Auto-Sync
+					-- and Clean Up replace every line and now save straight away
+					local function backUp(song, path)
+						if not (song.lyrics and macExtension(song.lyrics) == "json" and isfile(path)) then
+							return
+						end
+						local ok, raw = pcall(readfile, path)
+						if not ok or type(raw) ~= "string" or raw == "" then
+							return
+						end
+						local folder = MACOS_FOLDER .. "/lyric_backups"
+						local name = song.path:gsub("^[^/]*/", ""):gsub("%.%w+$", ""):gsub("/", " - "):gsub('[<>:"\\|%?%*%c]', "")
+						pcall(function()
+							if not isfolder(folder) then
+								makefolder(folder)
+							end
+							writefile(folder .. "/" .. name .. ".lyrics.json", raw)
+						end)
+					end
+					-- auto: an autosave (the status line keeps what it says)
+					function save(auto)
 						local song, doc = state.song, state.doc
 						if not song or not doc then
 							return false
 						end
 						renumber(doc)
 						local path = lyricsFileFor(song)
+						if not state.backedUp then
+							backUp(song, path)
+							state.backedUp = true
+						end
 						local ok, problem = pcall(writefile, path, HttpService:JSONEncode(doc))
 						if not ok then
 							setStatus("Couldn't save: " .. tostring(problem))
@@ -11686,10 +13471,69 @@ In "notes", say in one or two short sentences what you changed.]]
 						end
 						song.lyrics = path
 						markSaved()
-						setStatus("Saved next to the song. Music shows these lyrics now.")
+						saveLabel.Text = "Saved"
+						revertButton.Visible = state.opened ~= nil
+						if not auto then
+							setStatus("Saved next to the song. Music shows these lyrics now.")
+						end
 						return true
 					end
-					saveButton.MouseButton1Click:Connect(save)
+					saveButton.MouseButton1Click:Connect(function()
+						save()
+					end)
+
+					-- ---- Autosave ----
+					-- Changes save themselves a moment after the last one, and before
+					-- another song opens or the window closes, so closing or reloading
+					-- macOS loses nothing
+					local saveTicket = 0
+					function scheduleSave()
+						saveTicket += 1
+						local ticket, song = saveTicket, state.song
+						task.delay(1.5, function()
+							if ticket == saveTicket and state.dirty and state.song == song and not win.closed then
+								save(true)
+							end
+						end)
+					end
+					table.insert(win.cleanup, function()
+						if state.dirty then
+							save(true)
+						end
+					end)
+					-- Revert: the lyrics as they were when the song was opened
+					revertButton.MouseButton1Click:Connect(function()
+						local song = state.song
+						if not song or not state.opened then
+							return
+						end
+						local panel = openSheet("Revert to Opened", "Put back the lyrics of “" .. song.title .. "” as they were when you opened it? Everything changed since then is dropped.")
+						local go = sheetButtons(panel, 3, "Revert")
+						go.MouseButton1Click:Connect(function()
+							closeSheet()
+							if state.song ~= song then
+								return
+							end
+							saveTicket += 1
+							local path = lyricsFileFor(song)
+							if state.openedLyrics == path then
+								state.doc = HttpService:JSONDecode(HttpService:JSONEncode(state.opened))
+								save(true)
+							else
+								-- (it had no lyrics file of its own then: the one made since goes)
+								if isfile(path) then
+									pcall(delfile, path)
+								end
+								song.lyrics = state.openedLyrics
+								state.doc = loadDocument(song)
+								markSaved()
+							end
+							state.before, state.cleaned, state.selected = nil, false, nil
+							undoButton.Visible, revertButton.Visible = false, false
+							rebuildRows()
+							setStatus("Back to the lyrics from when you opened this song.")
+						end)
+					end)
 
 					-- ---- Auto-Sync ----
 					syncButton.MouseButton1Click:Connect(function()
@@ -11702,7 +13546,7 @@ In "notes", say in one or two short sentences what you changed.]]
 						for _, entry in ipairs(state.doc.Lyrics) do
 							has = has or isLyric(entry)
 						end
-						local panel = openSheet("Auto-Sync", "Whisper can't run inside Roblox, so this sends the song to Groq's Whisper, which writes and times the lyrics. It's free: make a key at console.groq.com (API Keys) and paste it here."
+						local panel = openSheet("Auto-Sync", "Whisper can't run inside Roblox, so this sends the song to Groq's Whisper, which writes and times the lyrics. Any part where it hears nothing for 6 s or more is sent again on its own, which catches singing it skipped. It's free: make a key at console.groq.com (API Keys) and paste it here."
 							.. (if has then " The lines below get replaced." else ""))
 						keyRow(panel, groqKey, 3, "Paste your Groq key (gsk_…)")
 						local status = sheetStatus(panel, 4)
@@ -11717,15 +13561,34 @@ In "notes", say in one or two short sentences what you changed.]]
 								return
 							end
 							busy = true
-							status.Text = "Listening… (about half a minute)"
 							task.spawn(function()
-								local words, problem = groqWords(key, song.path)
+								local function report(text)
+									if status.Parent then
+										status.Text = text
+									elseif state.song == song then
+										setStatus(text)
+									end
+								end
+								-- (a Roblox sound is downloaded from Roblox first)
+								local audio, problem = song.path, nil
+								if song.soundId then
+									report("Getting the sound from Roblox…")
+									audio, problem = soundAudioFile(song.soundId)
+								end
+								local words, second = nil, problem
+								if audio then
+									words, second = listenToSong(key, audio, report)
+								end
 								busy = false
 								if state.song ~= song then
 									return
 								end
 								if not words then
-									status.Text = problem
+									if status.Parent then
+										status.Text = second
+									else
+										setStatus(second)
+									end
 									return
 								end
 								state.before = nil
@@ -11741,7 +13604,9 @@ In "notes", say in one or two short sentences what you changed.]]
 										count += 1
 									end
 								end
-								setStatus(string.format("Synced %d lines from %d words. ✨ Clean Up can fix the line breaks.", count, #words))
+								setStatus(string.format("Synced %d lines from %d words%s. ✨ Clean Up can fix the line breaks.", count, #words,
+									(if second.again > 0 then string.format(" (%d heard on a second listen)", second.again) else "")
+									.. (if second.left > 0 then string.format(", %d quiet part%s not checked again", second.left, if second.left == 1 then "" else "s") else "")))
 							end)
 						end)
 					end)
@@ -11769,18 +13634,20 @@ In "notes", say in one or two short sentences what you changed.]]
 						elseif not cleaned then
 							return nil, notes
 						end
-						local old, new = 0, 0
+						local old, new, breaks = 0, 0, 0
 						for _, entry in ipairs(before.Lyrics) do
 							old += if isLyric(entry) then 1 else 0
 						end
 						for _, entry in ipairs(cleaned.Lyrics) do
 							new += if isLyric(entry) then 1 else 0
+							breaks += if not isLyric(entry) and entry.Id ~= "CERTIFICATION" then 1 else 0
 						end
 						state.before, state.doc, state.cleaned = before, cleaned, true
 						undoButton.Visible = true
 						markDirty()
 						rebuildRows()
-						local summary = string.format("Cleaned up: %d lines became %d. %s", old, new, notes)
+						local summary = string.format("Cleaned up: %d lines became %d%s. %s", old, new,
+							if breaks > 0 then string.format(", with %d instrumental break%s (•••)", breaks, if breaks == 1 then "" else "s") else "", notes)
 						setStatus(summary)
 						return summary
 					end
@@ -11795,7 +13662,7 @@ In "notes", say in one or two short sentences what you changed.]]
 							return
 						end
 						local key = macClaudeKey.read()
-						local panel = openSheet("Clean Up with Claude", "Claude Sonnet 5.5 puts each sung phrase on its own line and fixes misheard words. The timing stays Whisper's. It's billed to your Anthropic account (a few cents a song)."
+						local panel = openSheet("Clean Up with Claude", "Claude Sonnet 5.5 puts each sung phrase on its own line, fixes misheard words and marks the instrumental parts, where Music shows •••. The timing stays Whisper's. It's billed to your Anthropic account (a few cents a song)."
 							.. (if key then "" else " It uses your Claude key from System Settings > Ask, and there isn't one yet."))
 						local note = sheetField(panel, "Anything else to fix? (optional) Like: the singer says Farex, not Phyrex", 3, 80)
 						local status = sheetStatus(panel, 4)
@@ -11874,20 +13741,39 @@ In "notes", say in one or two short sentences what you changed.]]
 							return
 						end
 						local forCategory = song == nil
-						local panel = openSheet(if forCategory then "Cover for " .. category.title else "Cover", (if options.note then options.note .. " " else "")
-							.. (if forCategory then "Songs in " .. category.title .. " without a cover of their own show this one." else "Choose a picture for this song.")
-							.. " Find Covers looks for album covers online. If a picture isn't square, drag it to pick the part that shows.")
+						-- Two pictures: the cover (a square: lists, the player) and the
+						-- listening image (any shape: behind the lyrics while it plays)
+						local mode = if options.mode == "listening" then "listening" else "cover"
+						local listening = mode == "listening"
+						local panel = openSheet(if forCategory then (if listening then "Listening Image for " else "Cover for ") .. category.title else (if listening then "Listening Image" else "Cover"),
+							(if options.note then options.note .. " " else "")
+							.. (if listening then
+								(if forCategory then "Songs in " .. category.title .. " without one of their own show this one" else "This picture fills the lyrics screen")
+									.. " while the song plays, behind the lyrics. Any shape works: wide ones fit best. Find Pictures searches the web."
+								else (if forCategory then "Songs in " .. category.title .. " without a cover of their own show this one." else "Choose a picture for this song.")
+									.. " Find Covers looks for album covers, or any picture on the web. If a picture isn't square, drag it to pick the part that shows."))
 						local shade = sheet
 						local SIZE = 240
-						local holder = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, SIZE), LayoutOrder = 3, ZIndex = 22, Parent = panel})
-						local square = macNew("Frame", {
-							BackgroundColor3 = C.line, BackgroundTransparency = 0.9, AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromScale(0.5, 0),
-							Size = UDim2.fromOffset(SIZE, SIZE), ClipsDescendants = true, ZIndex = 22, Parent = holder,
+						-- Cover / Listening Image
+						local modeRow = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 3, ZIndex = 22, Parent = panel})
+						macNew("UIListLayout", {
+							FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Center,
+							SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6), Parent = modeRow,
 						})
+						local coverTab = chip(modeRow, "Cover", {LayoutOrder = 1, Size = UDim2.fromOffset(120, 28), ZIndex = 22}, not listening)
+						local listeningTab = chip(modeRow, "Listening Image", {LayoutOrder = 2, Size = UDim2.fromOffset(140, 28), ZIndex = 22}, listening)
+						local holder = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, SIZE), LayoutOrder = 4, ZIndex = 22, Parent = panel})
+						local square = macNew("Frame", {
+							BackgroundColor3 = C.line, BackgroundTransparency = 0.9, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+							Size = if listening then UDim2.fromOffset(360, 202) else UDim2.fromOffset(SIZE, SIZE), ClipsDescendants = true, ZIndex = 22, Parent = holder,
+						})
+						macCorner(square, if listening then 10 else 0)
 						local hint = macLabel(square, "No picture yet", 13, Enum.FontWeight.Medium, C.inkSoft, {
 							Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 23,
 						})
-						local picture = macNew("ImageLabel", {BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Stretch, Visible = false, ZIndex = 24, Parent = square})
+						local picture = macNew("ImageLabel", {
+							BackgroundTransparency = 1, ScaleType = if listening then Enum.ScaleType.Crop else Enum.ScaleType.Stretch, Visible = false, ZIndex = 24, Parent = square,
+						})
 						local grab = macButton(square, {Size = UDim2.fromScale(1, 1), ZIndex = 25})
 						-- (the covers found online, to choose from, take the square's place)
 						local results = macNew("ScrollingFrame", {
@@ -11902,52 +13788,77 @@ In "notes", say in one or two short sentences what you changed.]]
 						local resultsHint = macLabel(holder, "", 13, Enum.FontWeight.Medium, C.inkSoft, {
 							Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, TextWrapped = true, Visible = false, ZIndex = 23,
 						})
-						local row = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 4, ZIndex = 22, Parent = panel})
+						local row = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 5, ZIndex = 22, Parent = panel})
 						macNew("UIListLayout", {
 							FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Center,
 							SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8), Parent = row,
 						})
 						local chooseButton = chip(row, "Choose Picture…", {LayoutOrder = 1, ZIndex = 22})
-						local findButton = chip(row, "Find Covers…", {LayoutOrder = 2, ZIndex = 22})
-						local centerButton = chip(row, "Center", {LayoutOrder = 3, ZIndex = 22})
-						local searchRow = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 34), LayoutOrder = 4, Visible = false, ZIndex = 22, Parent = panel})
+						local findButton = chip(row, if listening then "Find Pictures…" else "Find Covers…", {LayoutOrder = 2, ZIndex = 22})
+						local centerButton = chip(row, "Center", {LayoutOrder = 3, ZIndex = 22, Visible = not listening})
+						local searchRow = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 34), LayoutOrder = 5, Visible = false, ZIndex = 22, Parent = panel})
 						local searchBox = sheetField(searchRow, "An album, a song or an artist", 1)
-						searchBox.Size = UDim2.new(1, -176, 1, 0)
+						searchBox.Size = UDim2.new(1, -262, 1, 0)
+						-- Albums (iTunes and Deezer) or Web (any picture, for songs with no album)
+						local source = if options.source == "web" or (listening and options.source ~= "albums") then "web" else "albums"
+						local sourceButton, sourceLabel = chip(searchRow, "", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -176, 0, 2), Size = UDim2.fromOffset(80, 30), ZIndex = 22})
+						local function paintSource()
+							sourceLabel.Text = if source == "web" then "Web" else "Albums"
+							searchBox.PlaceholderText = if source == "web" then "Anything: a song, a video, a picture" else "An album, a song or an artist"
+						end
+						paintSource()
 						local searchButton = chip(searchRow, "Search", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -88, 0, 2), Size = UDim2.fromOffset(80, 30), ZIndex = 22}, true)
 						local backButton = chip(searchRow, "Back", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 2), Size = UDim2.fromOffset(80, 30), ZIndex = 22})
-						local status = sheetStatus(panel, 5)
-						local saveCover = sheetButtons(panel, 6, "Save")
+						local status = sheetStatus(panel, 6)
+						local saveCover = sheetButtons(panel, 7, "Save")
 
 						local open = true
-						local current = {image = nil, temp = nil, width = 0, height = 0, focusX = 0.5, focusY = 0.5, from = nil}
+						-- picture: the openPicture result shown; temps: files made here, deleted at the end
+						local current = {picture = nil, temp = nil, temps = {}, width = 0, height = 0, focusX = 0.5, focusY = 0.5, from = nil}
 						local thumbs = {}
 						local function place()
-							if not current.image then
+							if not current.picture then
 								picture.Visible, hint.Visible = false, true
 								return
 							end
-							local wide = current.width >= current.height
-							local width = if wide then SIZE * current.width / current.height else SIZE
-							local height = if wide then SIZE else SIZE * current.height / current.width
-							picture.Size = UDim2.fromOffset(width, height)
-							picture.Position = UDim2.fromOffset(-(width - SIZE) * current.focusX, -(height - SIZE) * current.focusY)
+							if listening then
+								picture.Size, picture.Position = UDim2.fromScale(1, 1), UDim2.new()
+							else
+								local wide = current.width >= current.height
+								local width = if wide then SIZE * current.width / current.height else SIZE
+								local height = if wide then SIZE else SIZE * current.height / current.width
+								picture.Size = UDim2.fromOffset(width, height)
+								picture.Position = UDim2.fromOffset(-(width - SIZE) * current.focusX, -(height - SIZE) * current.focusY)
+							end
 							picture.Visible, hint.Visible = true, false
 						end
+						-- Shows a picture file; for a cover, one Roblox can't edit (too big,
+						-- say) is first shrunk by the PC helper if it's running
 						local function load(path)
-							local image = openPicture(path)
-							if not image then
-								status.Text = "That picture couldn't be opened (PNG or JPEG only)."
+							local opened, problem = openPicture(path)
+							if opened and not opened.pixels and not listening then
+								local smaller = shrinkPicture(path, opened.data, 1024)
+								if smaller then
+									table.insert(current.temps, smaller)
+									local again = openPicture(smaller)
+									if again and again.pixels then
+										opened = again
+									end
+								end
+							end
+							if not opened then
+								status.Text = "That picture couldn't be opened: " .. problem .. "."
 								return false
 							end
-							if current.image then
-								current.image:Destroy()
-							end
-							current.image, current.width, current.height = image, image.Size.X, image.Size.Y
+							current.picture, current.width, current.height = opened, opened.width, opened.height
 							current.focusX, current.focusY, current.from = 0.5, 0.5, nil
-							local ok, asset = pcall(getcustomasset, path)
+							local ok, asset = pcall(macCustomAsset, opened.path)
 							picture.Image = if ok then asset else ""
 							place()
-							status.Text = if current.width == current.height then "It's square already." else "Drag it to pick the part that shows."
+							status.Text = if listening then "Press Save to show it behind the lyrics."
+								elseif not opened.pixels then "Roblox can't crop this one (" .. tostring(opened.problem) .. "), so it'll show from the middle. Start the PC helper to crop big pictures."
+								elseif current.width == current.height then "It's square already."
+								else "Drag it to pick the part that shows."
 							return true
 						end
 						-- A picture saved to try: the last one goes
@@ -11962,7 +13873,8 @@ In "notes", say in one or two short sentences what you changed.]]
 							pcall(delfile, path)
 							return false
 						end
-						local existing = if song then coverFile(song.image, category.path) else coverFile(category.image, category.path)
+						local field = if listening then "listening" else "image"
+						local existing = coverFile((song or category)[field], category.path)
 						if existing then
 							load(existing)
 						end
@@ -11970,7 +13882,7 @@ In "notes", say in one or two short sentences what you changed.]]
 						-- Dragging moves the picture inside the square
 						local dragging = nil
 						grab.MouseButton1Down:Connect(function()
-							if current.image then
+							if current.picture and current.picture.pixels and not listening then
 								dragging = {start = UserInputService:GetMouseLocation(), x = current.focusX, y = current.focusY}
 							end
 						end)
@@ -11992,13 +13904,13 @@ In "notes", say in one or two short sentences what you changed.]]
 							open = false
 							moved:Disconnect()
 							released:Disconnect()
-							if current.image then
-								current.image:Destroy()
-								current.image = nil
-							end
+							current.picture = nil
 							if current.temp then
 								pcall(delfile, current.temp)
 								current.temp = nil
+							end
+							for _, path in ipairs(current.temps) do
+								pcall(delfile, path)
 							end
 							for _, path in ipairs(thumbs) do
 								pcall(delfile, path)
@@ -12020,25 +13932,62 @@ In "notes", say in one or two short sentences what you changed.]]
 								return
 							end
 							picking = true
-							status.Text = "Getting that cover…"
-							local base = MACOS_FOLDER .. "/cover_pick_" .. freshId(8)
-							local path = downloadPicture(cover.large, base) or downloadPicture(cover.small, base)
+							status.Text = if cover.web then "Getting that picture…" else "Getting that cover…"
+							-- The picture itself, else its smaller copy. A cover wants one
+							-- Roblox can crop (up to 1024 pixels a side: a bigger one is shrunk
+							-- by the PC helper if it's running); failing that, the first that
+							-- opens at all is used as it is.
+							local chosen, spares = nil, {}
+							for _, url in ipairs({cover.large, cover.small}) do
+								local file = downloadPicture(url, MACOS_FOLDER .. "/cover_pick_" .. freshId(8))
+								if not open then
+									if file then
+										pcall(delfile, file)
+									end
+									break
+								end
+								local opened = file and openPicture(file)
+								if opened and not opened.pixels and not listening then
+									local smaller = shrinkPicture(file, opened.data, 1024)
+									local again = smaller and openPicture(smaller)
+									if again and again.pixels then
+										pcall(delfile, file)
+										file, opened = smaller, again
+									elseif smaller then
+										pcall(delfile, smaller)
+									end
+								end
+								if opened and (listening or opened.pixels) then
+									chosen = file
+									break
+								elseif file then
+									table.insert(spares, {file = file, opens = opened ~= nil})
+								end
+							end
+							for _, spare in ipairs(spares) do
+								if not chosen and spare.opens and open then
+									chosen = spare.file
+								elseif spare.file ~= chosen then
+									pcall(delfile, spare.file)
+								end
+							end
 							picking = false
 							if not open then
-								if path then
-									pcall(delfile, path)
+								if chosen then
+									pcall(delfile, chosen)
 								end
 								return
-							elseif not path then
-								status.Text = "That cover couldn't be downloaded. Try another one."
+							elseif not chosen or not keep(chosen) then
+								status.Text = "That picture couldn't be downloaded or opened. Try another one."
 								return
 							end
-							if keep(path) then
-								current.from = cover
-								setFinding(false)
-								status.Text = "“" .. cover.title .. "”" .. (if cover.artist ~= "" then " by " .. cover.artist else "")
-									.. (if current.width == current.height then ". Press Save to use it." else ". Drag it to pick the part that shows.")
-							end
+							current.from = cover
+							setFinding(false)
+							status.Text = "“" .. cover.title .. "”" .. (if cover.artist ~= "" then (if cover.web then " from " else " by ") .. cover.artist else "")
+								.. (if listening then ". Press Save to show it behind the lyrics."
+									elseif not current.picture.pixels then ". Roblox can't crop this one, so it'll show from the middle."
+									elseif current.width == current.height then ". Press Save to use it."
+									else ". Drag it to pick the part that shows.")
 						end
 						local searchId = 0
 						local function search(query)
@@ -12055,15 +14004,19 @@ In "notes", say in one or two short sentences what you changed.]]
 									child:Destroy()
 								end
 							end
-							resultsHint.Text = "Looking for covers…"
+							resultsHint.Text = if source == "web" then "Looking on the web…" else "Looking for covers…"
 							resultsHint.Visible = finding
-							local found = findCovers(query)
+							local found = if source == "web" then findWebPictures(query) else findCovers(query)
 							if id ~= searchId or not open then
 								return 0
 							end
-							resultsHint.Text = if #found == 0 then "No covers found for “" .. query .. "”. Try the album's name, or the artist's." else ""
+							resultsHint.Text = if #found > 0 then ""
+								elseif source == "web" then "Nothing found on the web for “" .. query .. "”."
+								else "No album covers for “" .. query .. "”. Try the album's name, or Web for any picture."
 							resultsHint.Visible = finding and #found == 0
-							status.Text = if #found > 0 then "Pick a cover (point at one to see its album)." else ""
+							status.Text = if #found == 0 then ""
+								elseif source == "web" then "Pick a picture (point at one to see where it's from)."
+								else "Pick a cover (point at one to see its album)."
 							for index, cover in ipairs(found) do
 								local cell = macButton(results, {BackgroundTransparency = 0.9, BackgroundColor3 = C.line, LayoutOrder = index, ZIndex = 23})
 								macCorner(cell, 8)
@@ -12075,12 +14028,12 @@ In "notes", say in one or two short sentences what you changed.]]
 										pcall(delfile, path)
 									elseif path then
 										table.insert(thumbs, path)
-										local ok, asset = pcall(getcustomasset, path)
+										local ok, asset = pcall(macCustomAsset, path)
 										image.Image = if ok then asset else ""
 									end
 								end)
 								cell.MouseEnter:Connect(function()
-									status.Text = "“" .. cover.title .. "”" .. (if cover.artist ~= "" then " by " .. cover.artist else "")
+									status.Text = "“" .. cover.title .. "”" .. (if cover.artist ~= "" then (if cover.web then " from " else " by ") .. cover.artist else "")
 								end)
 								cell.MouseButton1Click:Connect(function()
 									task.spawn(pick, cover)
@@ -12100,6 +14053,11 @@ In "notes", say in one or two short sentences what you changed.]]
 							end
 						end)
 						searchButton.MouseButton1Click:Connect(function()
+							task.spawn(search, searchBox.Text)
+						end)
+						sourceButton.MouseButton1Click:Connect(function()
+							source = if source == "web" then "albums" else "web"
+							paintSource()
 							task.spawn(search, searchBox.Text)
 						end)
 						searchBox.FocusLost:Connect(function(enter)
@@ -12122,8 +14080,9 @@ In "notes", say in one or two short sentences what you changed.]]
 							end
 							local name, data = readPicked(picked)
 							local extension = name and macExtension(name) or ""
-							if not data or not MAC_IMAGE_EXTENSIONS[extension] then
-								status.Text = "Choose a PNG or JPEG picture."
+							local other = ({webp = true, gif = true, bmp = true, tif = true, tiff = true, heic = true})[extension]
+							if not data or not (MAC_IMAGE_EXTENSIONS[extension] or other) then
+								status.Text = "Choose a picture (PNG or JPEG; WebP and GIF too with the PC helper running)."
 								return
 							end
 							-- (a fresh name each time, or Roblox would show the last picture again)
@@ -12132,47 +14091,85 @@ In "notes", say in one or two short sentences what you changed.]]
 								status.Text = "That picture couldn't be read."
 								return
 							end
+							if other then
+								-- (Roblox only shows PNGs and JPEGs: the PC helper turns it into one)
+								status.Text = "Turning it into a JPEG…"
+								local converted = shrinkPicture(temp, data, 4096)
+								pcall(delfile, temp)
+								if not converted then
+									status.Text = "That's a ." .. extension .. " picture: Roblox only shows PNGs and JPEGs. Start the PC helper to use it, or pick another."
+									return
+								end
+								temp = converted
+							end
 							keep(temp)
 						end)
 						centerButton.MouseButton1Click:Connect(function()
 							current.focusX, current.focusY = 0.5, 0.5
 							place()
 						end)
+						-- Cover / Listening Image: the panel again, the other way (Ask, if
+						-- it's waiting, hears when that one closes)
+						local function switchMode(to)
+							if to == mode then
+								return
+							end
+							local reopened = table.clone(options)
+							reopened.mode = to
+							reopened.find = nil
+							options.done = nil
+							closeSheet()
+							openCover(target, reopened)
+						end
+						coverTab.MouseButton1Click:Connect(function()
+							switchMode("cover")
+						end)
+						listeningTab.MouseButton1Click:Connect(function()
+							switchMode("listening")
+						end)
 						local saving = false
 						saveCover.MouseButton1Click:Connect(function()
 							if saving then
 								return
-							elseif not current.image then
-								status.Text = if finding then "Pick one of the covers first." else "Choose a picture first."
+							elseif not current.picture then
+								status.Text = if finding then "Pick one of the pictures first." else "Choose a picture first."
 								return
 							end
 							saving = true
 							status.Text = "Saving…"
 							task.spawn(function()
-								local okPng, png = pcall(squarePng, current.image, current.focusX, current.focusY)
-								if not okPng then
-									saving = false
-									status.Text = "Couldn't make the cover: " .. tostring(png)
-									return
+								-- A cover is cropped to its square (as a PNG); a listening image,
+								-- or a cover Roblox can't crop, is kept as the file it is
+								local data, extension = current.picture.data, (current.picture.path:match("%.(%w+)$") or "png"):lower()
+								if not listening and current.picture.pixels then
+									local okPng, png = pcall(squarePng, current.picture, current.focusX, current.focusY)
+									if not okPng then
+										saving = false
+										status.Text = "Couldn't make the cover: " .. tostring(png)
+										return
+									end
+									data, extension = png, "png"
 								end
+								extension = if extension == "jpeg" then "jpg" else extension
 								local folder = category.path
 								local bare = if song then (song.file:gsub("%.%w+$", "")) else nil
-								local name = (if song then bare .. " cover-" else "cover-") .. freshId(6) .. ".png"
+								local kind = if listening then "listening" else "cover"
+								local name = (if song then bare .. " " .. kind .. "-" else kind .. "-") .. freshId(6) .. "." .. extension
 								local okWrite, problem = pcall(function()
-									writefile(folder .. "/" .. name, png)
+									writefile(folder .. "/" .. name, data)
 									-- info.json: the song (added if it isn't there) or the category, with this cover
 									local infoPath = folder .. "/info.json"
 									local infoText = if fileExists(infoPath) then readfile(infoPath)
 										else '{\n  "title": ' .. quoted(category.title) .. ',\n  "songs": {}\n}\n'
 									local merged = if song then withSong(infoText, song.file, song.title, song.artist or "") or infoText else infoText
-									local covered, coverProblem = withCover(merged, if song then song.file else nil, name)
+									local covered, coverProblem = withCover(merged, if song then song.file else nil, name, if listening then "listening" else nil)
 									if not covered then
 										error(coverProblem, 0)
 									end
 									writefile(infoPath, covered)
-									-- (and the cover this replaces, if Lyric Studio made it)
+									-- (and the picture this replaces, if Lyric Studio made it)
 									for _, entry in ipairs(macListFolder(folder)) do
-										if not entry.folder and entry.name ~= name and (if song then madeCover(entry.name, bare) else madeCategoryCover(entry.name)) then
+										if not entry.folder and entry.name ~= name and (if song then madeCover(entry.name, bare, kind) else madeCategoryCover(entry.name, kind)) then
 											pcall(delfile, entry.path)
 										end
 									end
@@ -12184,22 +14181,23 @@ In "notes", say in one or two short sentences what you changed.]]
 									return
 								end
 								local from = if current.from then " (“" .. current.from.title .. "”" .. (if current.from.artist ~= "" then " by " .. current.from.artist else "") .. ")" else ""
+								local what = if listening then "listening image" else "cover"
 								if song then
-									song.image = name
-									outcome = "The user saved a cover for “" .. song.title .. "”" .. from .. "."
+									song[field] = name
+									outcome = "The user saved a " .. what .. " for “" .. song.title .. "”" .. from .. "."
 								else
-									category.image = name
+									category[field] = name
 									if state.song and state.song.category.path == category.path then
-										state.song.category.image = name
+										state.song.category[field] = name
 									end
-									outcome = "The user saved a cover for the category " .. category.title .. from .. "."
+									outcome = "The user saved a " .. what .. " for the category " .. category.title .. from .. "."
 								end
 								closeSheet()
 								paintCover()
 								if forCategory then
 									fillSongs()
 								end
-								setStatus((if forCategory then category.title .. "'s cover saved" else "Cover saved") .. ". Music shows it now"
+								setStatus((if forCategory then category.title .. "'s " .. what else (what:gsub("^%l", string.upper))) .. " saved. Music shows it now"
 									.. (if isOwner then ", and Upload puts it on GitHub." else "."))
 							end)
 						end)
@@ -12289,6 +14287,18 @@ In "notes", say in one or two short sentences what you changed.]]
 								if categoryName then
 									add(categoryCover, folder .. categoryName)
 								end
+								-- Its listening image, and the category's if Lyric Studio made it
+								local songListening = coverFile(song.listening, song.category.path)
+								local listeningName = if songListening then songListening:match("([^/]+)$") else nil
+								if listeningName then
+									add(songListening, folder .. listeningName)
+								end
+								local categoryListening = coverFile(song.category.listening, song.category.path)
+								local categoryListeningName = categoryListening and categoryListening:match("([^/]+)$")
+								categoryListeningName = if categoryListeningName and madeCategoryCover(categoryListeningName, "listening") then categoryListeningName else nil
+								if categoryListeningName then
+									add(categoryListening, folder .. categoryListeningName)
+								end
 								-- info.json: the repo's own, with this song added if it isn't there
 								local infoText = nil
 								local escaped = folder:gsub("[^%w%-%._~/]", function(character)
@@ -12309,6 +14319,12 @@ In "notes", say in one or two short sentences what you changed.]]
 								if merged and categoryName then
 									merged = withCover(merged, nil, categoryName) or merged
 								end
+								if merged and listeningName then
+									merged = withCover(merged, song.file, listeningName, "listening") or merged
+								end
+								if merged and categoryListeningName then
+									merged = withCover(merged, nil, categoryListeningName, "listening") or merged
+								end
 								if merged then
 									table.insert(files, {path = folder .. "info.json", data = merged})
 								end
@@ -12318,7 +14334,9 @@ In "notes", say in one or two short sentences what you changed.]]
 								local function replaced(path)
 									local name = path:sub(#folder + 1)
 									return path:sub(1, #folder) == folder and not name:find("/")
-										and (madeCover(name, bare) or (categoryName ~= nil and madeCategoryCover(name)))
+										and (madeCover(name, bare) or (categoryName ~= nil and madeCategoryCover(name))
+											or (listeningName ~= nil and madeCover(name, bare, "listening"))
+											or (categoryListeningName ~= nil and madeCategoryCover(name, "listening")))
 								end
 								local commit, problem = upload(token, files, string.format("Add “%s” to %s (Lyric Studio on macOS)", song.title, relative), function(text)
 									status.Text = text
@@ -12437,6 +14455,115 @@ In "notes", say in one or two short sentences what you changed.]]
 						end)
 					end)
 
+					-- ---- Sound ID…: a Roblox sound as a song ----
+					-- Saved as "<title>.sound" (holding rbxassetid://<id>) in the category,
+					-- so Music plays it and Lyric Studio syncs it like any song
+					soundButton.MouseButton1Click:Connect(function()
+						local category = if state.song then state.song.category.path:sub(#MUSIC_FOLDER + 2) else ""
+						local panel = openSheet("Add a Roblox Sound", "A sound from Roblox plays as a song in Music: paste its id or its link. It's kept as a small .sound file in the category you type (lofi, or lofi/chill for one inside it), and Auto-Sync listens to it like any song.")
+						local idBox = sheetField(panel, "Sound ID or link (like rbxassetid://1837849285)", 3)
+						local categoryBox = sheetField(panel, "Category", 4)
+						categoryBox.Text = if category ~= "" then category else "roblox"
+						local titleBox = sheetField(panel, "Title", 5)
+						local artistBox = sheetField(panel, "Artist", 6)
+						local status = sheetStatus(panel, 7)
+						local go = sheetButtons(panel, 8, "Add")
+						local looked, found = nil, nil
+						-- Its name and creator, from Roblox, fill in what's still empty
+						local function lookUp()
+							local id = idBox.Text:match("(%d%d%d+)")
+							if not id or id == looked then
+								return
+							end
+							looked, found = id, nil
+							status.Text = "Looking it up…"
+							local ok, info = pcall(function()
+								return game:GetService("MarketplaceService"):GetProductInfo(tonumber(id), Enum.InfoType.Asset)
+							end)
+							if not idBox.Parent or looked ~= id then
+								return
+							end
+							if not ok or type(info) ~= "table" then
+								status.Text = "Roblox doesn't know an asset " .. id .. "."
+								return
+							elseif info.AssetTypeId ~= 3 then
+								status.Text = "Asset " .. id .. " isn't a sound."
+								return
+							end
+							found = id
+							local creator = type(info.Creator) == "table" and tostring(info.Creator.Name or "") or ""
+							if not titleBox.Text:match("%S") then
+								titleBox.Text = tostring(info.Name or "")
+							end
+							if not artistBox.Text:match("%S") and creator ~= "" then
+								artistBox.Text = creator
+							end
+							status.Text = "“" .. tostring(info.Name or id) .. "”" .. (if creator ~= "" then " by " .. creator else "") .. ". Press Add."
+						end
+						idBox.FocusLost:Connect(function()
+							task.spawn(lookUp)
+						end)
+						go.MouseButton1Click:Connect(function()
+							local id = idBox.Text:match("(%d%d%d+)")
+							if not id then
+								status.Text = "Paste the sound's id or link first."
+								return
+							end
+							if found ~= id then
+								lookUp()
+								if found ~= id then
+									return
+								end
+							end
+							local parts = {}
+							for part in categoryBox.Text:gsub("\\", "/"):gmatch("[^/]+") do
+								table.insert(parts, safeName(part):lower())
+							end
+							if #parts == 0 then
+								status.Text = "Type a category."
+								return
+							end
+							local title = titleBox.Text:match("^%s*(.-)%s*$")
+							title = if title ~= "" then title else "Sound " .. id
+							local artist = artistBox.Text:match("^%s*(.-)%s*$")
+							local folder = MUSIC_FOLDER
+							local file = safeName(title) .. ".sound"
+							local ok, problem = pcall(function()
+								if not isfolder(folder) then
+									makefolder(folder)
+								end
+								for _, part in ipairs(parts) do
+									folder ..= "/" .. part
+									if not isfolder(folder) then
+										makefolder(folder)
+									end
+								end
+								if fileExists(folder .. "/" .. file) then
+									error("there's already a song called “" .. title .. "” there", 0)
+								end
+								writefile(folder .. "/" .. file, "rbxassetid://" .. id .. "\n")
+								local infoPath = folder .. "/info.json"
+								local infoText = if fileExists(infoPath) then readfile(infoPath)
+									else '{\n  "title": ' .. quoted((parts[#parts]:gsub("^%l", string.upper))) .. ',\n  "description": "",\n  "songs": {}\n}\n'
+								local merged = withSong(infoText, file, title, artist)
+								if merged then
+									writefile(infoPath, merged)
+								end
+							end)
+							if not ok then
+								status.Text = "Couldn't add it: " .. tostring(problem)
+								return
+							end
+							closeSheet()
+							local song = fillSongs(folder .. "/" .. file)
+							if song then
+								openSong(song)
+							end
+							setStatus("Added to Music. Press Auto-Sync to make its lyrics.")
+						end)
+						idBox:CaptureFocus()
+					end)
+
 					-- ---- For Ask (Spotlight's Claude) ----
 					local studio = {}
 					win.lyrics = studio
@@ -12481,6 +14608,7 @@ In "notes", say in one or two short sentences what you changed.]]
 							table.insert(out, string.format("Open: “%s”%s, in the category %s (%s)", song.title,
 								if song.artist and song.artist ~= "" then " by " .. song.artist else "", song.category.title, song.path))
 							table.insert(out, "Song cover: " .. (if song.image ~= nil then "its own" elseif song.category.image ~= nil then "none (it shows the category's)" else "none"))
+							table.insert(out, "Listening image (behind the lyrics while it plays): " .. (if song.listening ~= nil then "its own" elseif song.category.listening ~= nil then "none (it shows the category's)" else "none"))
 							table.insert(out, "Category cover: " .. (if song.category.image ~= nil then "set" else "none"))
 							table.insert(out, "Lyrics: " .. (if count > 0 then count .. " lines" else "none yet (Auto-Sync makes them; it needs the user's Groq key, so they press it themselves)")
 								.. (if state.cleaned then ", cleaned up with Claude this session" else "")
@@ -12524,14 +14652,16 @@ In "notes", say in one or two short sentences what you changed.]]
 							return nil, "There's no song called “" .. tostring(name) .. "” in Music."
 						elseif state.song and state.song.path == best.path then
 							return state.song.title
-						elseif state.dirty and state.song and state.song.path ~= best.path then
-							return nil, "“" .. state.song.title .. "” has changes that aren't saved. Save them first (or ask the user)."
 						end
+						-- (changes to the open song save themselves before the other opens)
 						local song = fillSongs(best.path)
 						if song then
 							openSong(song)
 						end
-						return if state.song and state.song.path == best.path then best.title else nil, "“" .. best.title .. "” didn't open."
+						if state.song and state.song.path == best.path then
+							return best.title
+						end
+						return nil, "“" .. best.title .. "” didn't open."
 					end
 					function studio.cleanUp(noteText)
 						local key = macClaudeKey.read()
@@ -12555,7 +14685,7 @@ In "notes", say in one or two short sentences what you changed.]]
 						return nil, statusLabel.Text
 					end
 					-- Shows the covers found online in Cover; done(text) once it closes
-					function studio.findCovers(query, forCategory, categoryName, done)
+					function studio.findCovers(query, forCategory, categoryName, done, source, mode)
 						local target = nil
 						if categoryName and tostring(categoryName):match("%S") then
 							local wanted = tostring(categoryName):lower():match("^%s*(.-)%s*$")
@@ -12578,7 +14708,8 @@ In "notes", say in one or two short sentences what you changed.]]
 						else
 							return nil, "No song is open."
 						end
-						openCover(target, {find = query or "", note = "Ask found these covers: pick one and press Save, or close this.", done = done})
+						openCover(target, {find = query or "", source = source, done = done, mode = mode,
+							note = if source == "web" then "Ask looked on the web: pick a picture and press Save, or close this." else "Ask found these covers: pick one and press Save, or close this."})
 						return true
 					end
 					-- Shows Upload; it only uploads if the user presses Upload
@@ -12612,7 +14743,7 @@ In "notes", say in one or two short sentences what you changed.]]
 	-- ---------- YouTube ----------
 	-- Roblox can't play video (it won't load a video file a script saves), and
 	-- YouTube won't hand a game its streams, so watching needs the YouTube
-	-- helper (youtube_helper.py in the repo) running on this PC. It searches
+	-- PC helper (macos_helper.py in the repo) running on this PC. It searches
 	-- and decodes with yt-dlp and ffmpeg; this app paints its pictures into an
 	-- EditableImage and plays its sound in short mp3 pieces, keeping the
 	-- pictures in time with the sound.
@@ -12622,9 +14753,23 @@ In "notes", say in one or two short sentences what you changed.]]
 			background = Color3.fromRGB(15, 15, 15),
 			build = function(win)
 				local HELPER = "http://127.0.0.1:8765/"
-				local HELPER_FILE = "https://raw.githubusercontent.com/" .. ASSET_REPO .. "/" .. ASSET_BRANCH .. "/youtube_helper.py"
+				local HELPER_FILE = "https://raw.githubusercontent.com/" .. ASSET_REPO .. "/" .. ASSET_BRANCH .. "/macos_helper.py"
 				local FOLDER = "coolui_youtube"
-				local FPS = 24
+				-- (the helper sends no more than the video has: a 25 fps video stays 25)
+				local FPS = 30
+				-- Picture sizes, by their short side: 576 is 1024 x 576, nearly the
+				-- biggest an EditableImage can be. Auto picks the one the picture is
+				-- shown at (the helper hands pictures over far faster than they play,
+				-- even 1024 x 576 at 30 a second).
+				local QUALITIES = {
+					{key = "auto", label = "Auto"},
+					{key = 576, label = "576p"},
+					{key = 432, label = "432p"},
+					{key = 360, label = "360p"},
+					{key = 270, label = "270p"},
+				}
+				local helperVersion = 0
+				local downloadsFolder = nil
 				local RED = Color3.fromRGB(255, 0, 51)
 				local GREY = Color3.fromRGB(170, 170, 170)
 				local CHIP = Color3.fromRGB(39, 39, 39)
@@ -12703,7 +14848,7 @@ In "notes", say in one or two short sentences what you changed.]]
 						ensureMacFolder()
 						writefile(path, macMakePng(size, size, 4, table.concat(rows)))
 					end
-					return getcustomasset(path)
+					return macCustomAsset(path)
 				end
 				local triangle = ""
 				pcall(function()
@@ -12761,6 +14906,7 @@ In "notes", say in one or two short sentences what you changed.]]
 					{key = "home", label = "Home", width = 64, kind = "video", query = "trending"},
 					{key = "shorts", label = "Shorts", width = 72, kind = "shorts", query = "trending"},
 					{key = "live", label = "Live", width = 56, kind = "live", query = "live"},
+					{key = "downloads", label = "Downloads", width = 96, kind = "downloads"},
 				}
 				local tabButtons = {}
 				local currentTab = TABS[1]
@@ -12842,10 +14988,10 @@ In "notes", say in one or two short sentences what you changed.]]
 					noticeButtons.Visible = withButtons == true
 				end
 				local function showHelperMissing()
-					showNotice("YouTube needs its helper",
+					showNotice("YouTube needs the PC helper",
 						"Roblox can't play video by itself, so a small program on your PC does it. Install Python, yt-dlp "
-							.. "(<b>pip install -U yt-dlp</b>) and ffmpeg, download <b>youtube_helper.py</b> from the macOS in Roblox repo, "
-							.. "and run <b>python youtube_helper.py</b>. Leave it open while you watch.", true)
+							.. "(<b>pip install -U yt-dlp</b>) and ffmpeg, download <b>macos_helper.py</b> from the macOS in Roblox repo, "
+							.. "and run <b>python macos_helper.py</b>. Leave it open while you watch.", true)
 				end
 
 				-- Thumbnails: saved in the workspace, so they load straight away next time
@@ -12862,7 +15008,7 @@ In "notes", say in one or two short sentences what you changed.]]
 							end
 						end)
 						if ok and label.Parent then
-							label.Image = getcustomasset(path)
+							label.Image = macCustomAsset(path)
 						end
 					end)
 				end
@@ -12917,6 +15063,17 @@ In "notes", say in one or two short sentences what you changed.]]
 							macCorner(badge, 4)
 							macNew("UIPadding", {PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5), Parent = badge})
 						end
+						-- Saved on this PC (or on its way), in the other corner
+						local savedText = if item.state == "downloading" then string.format("Downloading %d%%", math.floor(tonumber(item.percent) or 0))
+							elseif item.downloaded or item.state == "done" then "Downloaded" else nil
+						if savedText then
+							local saved = macLabel(thumb, savedText, 11, Enum.FontWeight.SemiBold, white, {
+								Position = UDim2.fromOffset(6, 6), Size = UDim2.fromOffset(0, 18), AutomaticSize = Enum.AutomaticSize.X,
+								BackgroundTransparency = 0.25, BackgroundColor3 = Color3.new(0, 0, 0), ZIndex = 4,
+							})
+							macCorner(saved, 4)
+							macNew("UIPadding", {PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5), Parent = saved})
+						end
 						macLabel(card, item.title or "", if vertical then 13 else 14, Enum.FontWeight.Medium, white, {
 							Position = UDim2.new(0, 0, 1, if vertical then -42 else -66), Size = UDim2.new(1, 0, 0, if vertical then 34 else 38),
 							TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
@@ -12964,6 +15121,47 @@ In "notes", say in one or two short sentences what you changed.]]
 					showNotice(if #results == 0 then "No results" else nil)
 					renderResults()
 					return results
+				end
+
+				-- The Downloads tab: videos saved on this PC (and ones on their way),
+				-- the newest first; `filter` keeps titles and channels that have it
+				local function showDownloads(filter)
+					searchNumber += 1
+					local number = searchNumber
+					results = {}
+					resultsKind = "video"
+					renderResults()
+					if helperVersion < 2 then
+						showNotice("Downloads need the new PC helper",
+							"Download <b>macos_helper.py</b> (Copy Helper Link), and run it instead of the old YouTube helper.", true)
+						return
+					end
+					showNotice("Loading…")
+					local response = helper("downloads")
+					local data = response and decode(response)
+					if number ~= searchNumber or not windowOpen then
+						return
+					end
+					if not data then
+						showHelperMissing()
+						return
+					end
+					local wanted = tostring(filter or ""):lower()
+					for _, item in ipairs(data.downloads or {}) do
+						local text = ((item.title or "") .. " " .. (item.channel or "")):lower()
+						if item.state ~= "failed" and (wanted == "" or text:find(wanted, 1, true)) then
+							table.insert(results, item)
+						end
+					end
+					downloadsFolder = data.folder or downloadsFolder
+					if #results == 0 then
+						showNotice(if wanted ~= "" then "No downloads match" else "No downloads yet",
+							"Press <b>Download</b> under a video to save it on your PC" .. (if downloadsFolder then " (in " .. downloadsFolder .. ")" else "")
+								.. ". A downloaded video plays from the file, at full quality, without waiting on the internet.")
+					else
+						showNotice(nil)
+					end
+					renderResults()
 				end
 
 				-- ---- The player ----
@@ -13043,7 +15241,7 @@ In "notes", say in one or two short sentences what you changed.]]
 				})
 				macCorner(liveDot, UDim.new(1, 0))
 				local progress = macButton(controls, {
-					Position = UDim2.new(0, 176, 0.5, -8), Size = UDim2.new(1, -176 - 146, 0, 16), ZIndex = 7,
+					Position = UDim2.new(0, 176, 0.5, -8), Size = UDim2.new(1, -176 - 364, 0, 16), ZIndex = 7,
 				})
 				local track = macNew("Frame", {
 					BackgroundColor3 = white, BackgroundTransparency = 0.75, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5),
@@ -13065,6 +15263,47 @@ In "notes", say in one or two short sentences what you changed.]]
 				local muteLabel = macLabel(muteButton, "Mute", 13, Enum.FontWeight.SemiBold, white, {
 					Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 8,
 				})
+				-- The picture size (a menu above it), and Download: saves the video
+				-- on the PC, then plays it from there
+				local function controlChip(text, right, width)
+					local button = macButton(controls, {
+						AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, right, 0, 0), Size = UDim2.fromOffset(width, 36),
+						BackgroundTransparency = 0, BackgroundColor3 = CHIP, ZIndex = 7,
+					})
+					macCorner(button, UDim.new(1, 0))
+					local label = macLabel(button, text, 13, Enum.FontWeight.SemiBold, white, {
+						Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 8,
+					})
+					return button, label
+				end
+				local qualityButton, qualityLabel = controlChip("Auto", -140, 96)
+				local downloadButton, downloadLabel = controlChip("Download", -244, 112)
+				-- (the menu sits over everything in the player, with a see-through layer
+				-- under it that closes it when clicked anywhere else)
+				local menuShade = macButton(playerView, {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false, ZIndex = 11})
+				local qualityMenu = macNew("Frame", {
+					BackgroundColor3 = Color3.fromRGB(33, 33, 33), BorderSizePixel = 0, AnchorPoint = Vector2.new(1, 1),
+					Size = UDim2.fromOffset(150, #QUALITIES * 30 + 10), Visible = false, ZIndex = 12, Parent = playerView,
+				})
+				macCorner(qualityMenu, 10)
+				macStroke(qualityMenu, Color3.fromRGB(70, 70, 70), 0, 1)
+				macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Parent = qualityMenu})
+				macNew("UIPadding", {PaddingTop = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5), Parent = qualityMenu})
+				local qualityRows = {}
+				for order, quality in ipairs(QUALITIES) do
+					local row = macButton(qualityMenu, {Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, BackgroundColor3 = white, LayoutOrder = order, ZIndex = 13})
+					local label = macLabel(row, quality.label, 13, Enum.FontWeight.Medium, white, {
+						Position = UDim2.fromOffset(30, 0), Size = UDim2.new(1, -36, 1, 0), ZIndex = 14,
+					})
+					local tick = macLabel(row, "✓", 13, Enum.FontWeight.Bold, white, {Position = UDim2.fromOffset(10, 0), Size = UDim2.fromOffset(16, 30), ZIndex = 14})
+					row.MouseEnter:Connect(function()
+						row.BackgroundTransparency = 0.9
+					end)
+					row.MouseLeave:Connect(function()
+						row.BackgroundTransparency = 1
+					end)
+					qualityRows[order] = {row = row, label = label, tick = tick, quality = quality}
+				end
 				-- Full screen, at the end of the controls: four corners pointing out
 				-- (go full screen) or in (come back)
 				local fullscreenButton = roundButton(controls, {
@@ -13157,7 +15396,7 @@ In "notes", say in one or two short sentences what you changed.]]
 							end
 							table.insert(player.files, path)
 							local sound = macNew("Sound", {
-								Name = "coolui_youtube_sound", SoundId = getcustomasset(path), Volume = if player.muted then 0 else player.volume,
+								Name = "coolui_youtube_sound", SoundId = macCustomAsset(path), Volume = if player.muted then 0 else player.volume,
 								Parent = SoundService,
 							})
 							table.insert(player.sounds, sound)
@@ -13258,18 +15497,18 @@ In "notes", say in one or two short sentences what you changed.]]
 					local nextFrame = 0
 					local misses = 0
 					while gen == player.gen do
-						if #player.queue >= info.fps * 2 then
+						if #player.queue >= (player.queueMax or info.fps * 2) then
 							task.wait(0.03)
 							continue
 						end
-						local response = helper(("frames?session=%s&from=%d&max=12&wait=2"):format(info.session, nextFrame))
+						local response = helper(("frames?session=%s&from=%d&max=%d&wait=2"):format(info.session, nextFrame, player.batch or 12))
 						if gen ~= player.gen then
 							break
 						end
 						if not response or tonumber(response.StatusCode) ~= 200 then
 							misses += 1
 							if misses >= 6 then
-								setStatus("The YouTube helper stopped answering.")
+								setStatus("The PC helper stopped answering.")
 								break
 							end
 							task.wait(0.5)
@@ -13304,6 +15543,69 @@ In "notes", say in one or two short sentences what you changed.]]
 					pauseIcon.Visible = playing
 				end
 
+				-- ---- Picture size ----
+				local function currentQuality()
+					for _, quality in ipairs(QUALITIES) do
+						if quality.key == macSettings.youtubeQuality then
+							return quality.key
+						end
+					end
+					return "auto"
+				end
+				-- The picture's width and height for a video. Auto: the smallest size
+				-- at least as big as the picture is shown, in real pixels (so full
+				-- screen gets 576p, a small window less).
+				local function pictureSize(vertical)
+					local side = tonumber(currentQuality())
+					if not side then
+						local box = stage.AbsoluteSize
+						local shown = if vertical then math.min(box.X, box.Y * 9 / 16) else math.min(box.Y, box.X * 9 / 16)
+						side = 576
+						for i = #QUALITIES, 2, -1 do
+							if QUALITIES[i].key >= shown * 0.95 then
+								side = QUALITIES[i].key
+								break
+							end
+						end
+					end
+					local long = math.floor(side * 16 / 9 + 0.5)
+					if vertical then
+						return side, long
+					end
+					return long, side
+				end
+				local function paintQuality()
+					local chosen = currentQuality()
+					local info = player.info
+					local side = if info then math.min(info.width, info.height) else nil
+					qualityLabel.Text = if chosen ~= "auto" then chosen .. "p" elseif side then "Auto · " .. side .. "p" else "Auto"
+					for _, entry in ipairs(qualityRows) do
+						entry.tick.Visible = entry.quality.key == chosen
+						entry.label.Text = if entry.quality.key == "auto" and side and chosen == "auto" then "Auto (" .. side .. "p)" else entry.quality.label
+					end
+				end
+				paintQuality()
+
+				-- ---- Downloads ----
+				-- (what this window knows of each video's download)
+				local downloads = {}
+				local function isDownloaded(item)
+					local known = downloads[item.id]
+					return (known ~= nil and known.state == "done") or item.downloaded == true or item.state == "done"
+						or (player.info ~= nil and player.info.id == item.id and player.info.downloaded == true)
+				end
+				local function paintDownload(item)
+					downloadButton.Visible = item ~= nil and not item.live and not (player.info and player.info.live)
+					if not item then
+						return
+					end
+					local known = downloads[item.id]
+					downloadLabel.Text = if isDownloaded(item) then "Downloaded"
+						elseif known and known.state == "downloading" then string.format("Saving %d%%", math.floor(tonumber(known.percent) or 0))
+						elseif known and known.state == "failed" then "Retry Download"
+						else "Download"
+				end
+
 				-- ---- Full screen ----
 				-- The window covers the screen and the picture fills it, with the
 				-- title and controls over it. They get out of the way while the
@@ -13322,6 +15624,9 @@ In "notes", say in one or two short sentences what you changed.]]
 					end
 					overlayShown = show
 					controls.Visible = show
+					if not show then
+						qualityMenu.Visible, menuShade.Visible = false, false
+					end
 					videoTitle.Visible = show
 					videoChannel.Visible = show
 					backButton.Visible = show
@@ -13416,7 +15721,8 @@ In "notes", say in one or two short sentences what you changed.]]
 					progress.Visible = false
 					fill.Size = UDim2.fromScale(0, 1)
 					knob.Position = UDim2.fromScale(0, 0.5)
-					local w, h = if vertical then 270 else 480, if vertical then 480 else 270
+					local w, h = pictureSize(vertical)
+					paintDownload(item)
 					local response = helper(("play?id=%s&w=%d&h=%d&fps=%d&start=%d"):format(item.id, w, h, FPS, math.floor(startAt or 0)))
 					if gen ~= player.gen or not windowOpen then
 						local data = response and decode(response)
@@ -13426,7 +15732,7 @@ In "notes", say in one or two short sentences what you changed.]]
 						return
 					end
 					if not response then
-						setStatus("Start the YouTube helper on your PC to watch.")
+						setStatus("Start the PC helper (macos_helper.py) to watch.")
 						return
 					end
 					local info = decode(response)
@@ -13435,7 +15741,14 @@ In "notes", say in one or two short sentences what you changed.]]
 						return
 					end
 					player.info = info
+					-- (big pictures take a lot of memory: about 2.4 MB each at 576p, so
+					-- fewer wait in line, and fewer come in each batch)
+					local frameBytes = info.width * info.height * 4
+					player.queueMax = math.clamp(math.floor(64e6 / frameBytes), 8, info.fps * 2)
+					player.batch = math.clamp(math.floor(12e6 / frameBytes), 3, 12)
 					paintPlayButton()
+					paintQuality()
+					paintDownload(item)
 					videoTitle.Text = if info.title ~= "" then info.title else videoTitle.Text
 					videoChannel.Text = (if info.channel ~= "" then info.channel else videoChannel.Text) .. (if info.live then "  ·  Live now" else "")
 					timeLabel.Position = UDim2.fromOffset(if info.live then 64 else 48, 0)
@@ -13568,6 +15881,130 @@ In "notes", say in one or two short sentences what you changed.]]
 					step(1)
 				end)
 
+				-- Where the video is now, in seconds from its start
+				local function position()
+					local info = player.info
+					if not info or info.live then
+						return 0
+					end
+					return (info.start or 0) + (player.time() or 0)
+				end
+
+				-- The picture size menu: a new size starts the video again where it is
+				local function closeQualityMenu()
+					qualityMenu.Visible, menuShade.Visible = false, false
+				end
+				qualityButton.MouseButton1Click:Connect(function()
+					if qualityMenu.Visible then
+						closeQualityMenu()
+						return
+					end
+					paintQuality()
+					local corner = (qualityButton.AbsolutePosition + Vector2.new(qualityButton.AbsoluteSize.X, 0) - playerView.AbsolutePosition) / getScale()
+					qualityMenu.Position = UDim2.fromOffset(corner.X, corner.Y - 8)
+					qualityMenu.Visible, menuShade.Visible = true, true
+				end)
+				menuShade.MouseButton1Click:Connect(closeQualityMenu)
+				for _, entry in ipairs(qualityRows) do
+					entry.row.MouseButton1Click:Connect(function()
+						closeQualityMenu()
+						macSettings.youtubeQuality = entry.quality.key
+						saveMacSettings()
+						paintQuality()
+						local info = player.info
+						if info and playingItem then
+							local w, h = pictureSize(playingItem.short == true)
+							if w ~= info.width or h ~= info.height then
+								task.spawn(startPlayback, playingItem, position())
+							end
+						end
+					end)
+				end
+
+				-- Download: the helper saves the video on this PC (yt-dlp, or the public
+				-- servers when YouTube refuses it). Once it's there, a video still
+				-- playing carries on from the file, at its full quality.
+				local function followDownload(item)
+					while windowOpen do
+						task.wait(0.5)
+						local response = helper("downloads")
+						local data = response and decode(response)
+						local mine = nil
+						for _, entry in ipairs(data and data.downloads or {}) do
+							if entry.id == item.id then
+								mine = entry
+							end
+						end
+						if mine then
+							downloads[item.id] = {state = mine.state, percent = mine.percent, error = mine.error}
+						end
+						if playingItem == item then
+							paintDownload(item)
+						end
+						if not mine or mine.state ~= "downloading" then
+							break
+						end
+					end
+					local known = downloads[item.id]
+					if not windowOpen or not known then
+						return
+					end
+					if known.state == "done" then
+						item.downloaded = true
+						local info = player.info
+						if playingItem == item and info and not info.downloaded and not info.live and not player.paused and not player.finished then
+							startPlayback(item, position())
+						end
+						if currentTab.kind == "downloads" and not playerView.Visible then
+							showDownloads(field.Text)
+						end
+					elseif known.state == "failed" and playingItem == item then
+						local text = "Couldn't download it: " .. tostring(known.error or "the helper didn't say why.")
+						setStatus(text)
+						task.delay(8, function()
+							if stageStatus.Text == text then
+								setStatus(nil)
+							end
+						end)
+					end
+				end
+				downloadButton.MouseButton1Click:Connect(function()
+					local item = playingItem
+					if not item or item.live then
+						return
+					end
+					local known = downloads[item.id]
+					if known and known.state == "downloading" then
+						return
+					end
+					if isDownloaded(item) then
+						local text = "Saved on your PC" .. (if downloadsFolder then ", in " .. downloadsFolder else "") .. "."
+						setStatus(text)
+						task.delay(4, function()
+							if stageStatus.Text == text then
+								setStatus(nil)
+							end
+						end)
+						return
+					end
+					if helperVersion < 2 then
+						setStatus("Downloading needs the new PC helper: download macos_helper.py and run it instead of the old YouTube helper.")
+						return
+					end
+					downloads[item.id] = {state = "downloading", percent = 0}
+					paintDownload(item)
+					task.spawn(function()
+						local response = helper("download?id=" .. item.id)
+						local data = response and decode(response)
+						if not data or tonumber(response.StatusCode) ~= 200 then
+							downloads[item.id] = {state = "failed", error = if data and data.error then data.error else "the helper didn't answer."}
+						elseif data.state == "done" then
+							downloads[item.id] = {state = "done"}
+						end
+						followDownload(item)
+					end)
+				end)
+
 				-- Every frame: the picture for the sound's position, and the controls
 				table.insert(win.cleanup, RunService.RenderStepped:Connect(function()
 					local info = player.info
@@ -13601,7 +16038,7 @@ In "notes", say in one or two short sentences what you changed.]]
 								player.buffering = true
 								player.current:Pause()
 								setStatus("Buffering…")
-							elseif player.buffering and (#player.queue >= info.fps or player.picturesDone) then
+							elseif player.buffering and (#player.queue >= math.min(info.fps, (player.queueMax or info.fps) - 1) or player.picturesDone) then
 								player.buffering = false
 								player.current:Resume()
 								setStatus(nil)
@@ -13675,6 +16112,10 @@ In "notes", say in one or two short sentences what you changed.]]
 					if text ~= "" then
 						field.Text = text
 					end
+					if currentTab.kind == "downloads" then
+						task.spawn(showDownloads, text)
+						return
+					end
 					task.spawn(function()
 						local found = search(if text ~= "" then text else currentTab.query, currentTab.kind)
 						if found and found[1] and request.autoplay then
@@ -13705,7 +16146,12 @@ In "notes", say in one or two short sentences what you changed.]]
 					tabButtons[tab.key].button.MouseButton1Click:Connect(function()
 						currentTab = tab
 						paintTabs()
-						handle({query = field.Text})
+						-- (Downloads shows them all; searching there narrows them down)
+						if tab.kind == "downloads" then
+							task.spawn(showDownloads, "")
+						else
+							handle({query = field.Text})
+						end
 					end)
 				end
 				retryButton.MouseButton1Click:Connect(function()
@@ -13726,10 +16172,1024 @@ In "notes", say in one or two short sentences what you changed.]]
 						showHelperMissing()
 						return
 					end
+					local data = decode(response)
+					helperVersion = tonumber(data and data.version) or 1
+					downloadsFolder = data and data.downloads
 					handle(args)
 				end)
 			end,
 		})
+	end
+
+	-- ---------- Safari ----------
+	-- A real web browser. The PC helper (macos_helper.py) runs Edge or Chrome
+	-- hidden and sends its page as pictures, which are painted into an
+	-- EditableImage like YouTube's; clicks, scrolling and typing on the
+	-- picture go back to it. One page at a time, in one window.
+	local SAFARI_FAVORITES = {
+		{"Google", "https://www.google.com", Color3.fromRGB(66, 133, 244)},
+		{"YouTube", "https://www.youtube.com", Color3.fromRGB(255, 0, 51)},
+		{"Wikipedia", "https://www.wikipedia.org", Color3.fromRGB(90, 90, 96)},
+		{"Roblox", "https://www.roblox.com", Color3.fromRGB(30, 30, 34)},
+		{"GitHub", "https://github.com", Color3.fromRGB(36, 41, 47)},
+		{"DuckDuckGo", "https://duckduckgo.com", Color3.fromRGB(222, 88, 51)},
+		{"Reddit", "https://www.reddit.com", Color3.fromRGB(255, 69, 0)},
+		{"Apple", "https://www.apple.com", Color3.fromRGB(142, 142, 147)},
+	}
+	appBuilders.safari = function(args)
+		openWindow({
+			app = "safari", title = "", menuName = "Safari", width = 1040, height = 660, minWidth = 560, minHeight = 360,
+			background = C.window,
+			build = function(win)
+				local HttpService = game:GetService("HttpService")
+				local AssetService = game:GetService("AssetService")
+				local content = win.content
+				local open = true
+				local started = false -- the helper's browser is showing this window's page
+				local state = {url = "", title = "", loading = false, back = false, forward = false}
+				local image, imageSize = nil, Vector2.zero
+				local view = Vector2.new(1024, 576) -- the page's size in its own pixels
+				local seq = -1 -- the newest picture painted
+				local going = false -- a page asked for and not reported yet
+
+				local function header(response, name)
+					for key, value in pairs(response.Headers or {}) do
+						if tostring(key):lower() == name then
+							return value
+						end
+					end
+					return nil
+				end
+
+				-- ---- Toolbar, in the title bar ----
+				local function toolButton(icon, x)
+					local button = macButton(win.body, {
+						Position = UDim2.fromOffset(x, 12), Size = UDim2.fromOffset(30, 28), BackgroundColor3 = C.line, ZIndex = 5,
+					})
+					macCorner(button, 8)
+					local glyph = macImage(button, icon, 18, C.ink, {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 6})
+					button.MouseEnter:Connect(function()
+						button.BackgroundTransparency = 0.94
+					end)
+					button.MouseLeave:Connect(function()
+						button.BackgroundTransparency = 1
+					end)
+					return button, glyph
+				end
+				local backButton, backIcon = toolButton(I.back, 92)
+				local forwardButton, forwardIcon = toolButton(I.forward, 124)
+				local field = macNew("Frame", {
+					BackgroundColor3 = C.line, BackgroundTransparency = 0.93, BorderSizePixel = 0, Position = UDim2.fromOffset(168, 10),
+					Size = UDim2.new(1, -186, 0, 32), ZIndex = 5, ClipsDescendants = true, Parent = win.body,
+				})
+				macCorner(field, UDim.new(1, 0))
+				local fieldIcon = macImage(field, I.search, 15, C.inkSoft, {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 12, 0.5, 0), ZIndex = 6})
+				local address = macNew("TextBox", {
+					BackgroundTransparency = 1, ClearTextOnFocus = false, Text = "", PlaceholderText = "Search or enter website name",
+					PlaceholderColor3 = C.inkSoft, TextColor3 = C.ink, FontFace = macFont(Enum.FontWeight.Medium), TextSize = 14,
+					TextXAlignment = Enum.TextXAlignment.Center, TextTruncate = Enum.TextTruncate.AtEnd,
+					Position = UDim2.fromOffset(34, 0), Size = UDim2.new(1, -74, 1, 0), ZIndex = 6, Parent = field,
+				})
+				local reloadButton = macButton(field, {
+					AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -5, 0.5, 0), Size = UDim2.fromOffset(28, 26),
+					BackgroundColor3 = C.line, ZIndex = 6,
+				})
+				macCorner(reloadButton, UDim.new(1, 0))
+				local reloadIcon = macImage(reloadButton, I.reload, 15, C.inkSoft, {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 7})
+				-- (loading: a blue line along the bottom of the address field)
+				local progress = macNew("Frame", {
+					BackgroundColor3 = C.accent, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0),
+					Size = UDim2.new(0, 0, 0, 2), Visible = false, ZIndex = 7, Parent = field,
+				})
+
+				-- ---- The page ----
+				local screen = macNew("ImageButton", {
+					AutoButtonColor = false, BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Size = UDim2.fromScale(1, 1),
+					ScaleType = Enum.ScaleType.Stretch, Image = "", ZIndex = 2, Parent = content,
+				})
+				-- Typing goes into this hidden box while the page has the keyboard
+				-- (so the keys don't also move your character), and on to the page
+				local typer = macNew("TextBox", {
+					BackgroundTransparency = 1, TextTransparency = 1, Text = "", ClearTextOnFocus = false, TextEditable = true,
+					Size = UDim2.fromOffset(1, 1), ZIndex = 1, Parent = content,
+				})
+
+				-- Start page: favorites
+				local startPage = macNew("Frame", {
+					BackgroundColor3 = C.window, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), Visible = false, ZIndex = 4, Parent = content,
+				})
+				macLabel(startPage, "Favorites", 22, Enum.FontWeight.Bold, C.ink, {
+					AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 56), Size = UDim2.fromOffset(520, 30), ZIndex = 5,
+				})
+				local tiles = macNew("Frame", {
+					BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 100),
+					Size = UDim2.fromOffset(520, 240), ZIndex = 5, Parent = startPage,
+				})
+				macNew("UIGridLayout", {CellSize = UDim2.fromOffset(110, 106), CellPadding = UDim2.fromOffset(26, 12), SortOrder = Enum.SortOrder.LayoutOrder, Parent = tiles})
+				local startStatus = macLabel(startPage, "", 13, Enum.FontWeight.Regular, C.inkSoft, {
+					AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 350), Size = UDim2.fromOffset(520, 20),
+					TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 5,
+				})
+
+				-- When the helper isn't there (or is too old)
+				local notice = macNew("Frame", {BackgroundColor3 = C.window, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), Visible = false, ZIndex = 8, Parent = content})
+				macImage(notice, I.compass, 46, C.inkSoft, {AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 0.42, -44), ZIndex = 9})
+				local noticeTitle = macLabel(notice, "", 20, Enum.FontWeight.Bold, C.ink, {
+					AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 0.42, 0), Size = UDim2.fromOffset(520, 28),
+					TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 9,
+				})
+				local noticeText = macLabel(notice, "", 14, Enum.FontWeight.Regular, C.inkSoft, {
+					AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.42, 8), Size = UDim2.fromOffset(500, 84),
+					TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, RichText = true, ZIndex = 9,
+				})
+				local noticeButtons = macNew("Frame", {
+					BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.42, 100), Size = UDim2.fromOffset(300, 30),
+					ZIndex = 9, Parent = notice,
+				})
+				macNew("UIListLayout", {
+					FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Center,
+					Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder, Parent = noticeButtons,
+				})
+				local function noticeButton(text, order, primary)
+					local button = macButton(noticeButtons, {
+						Size = UDim2.fromOffset(140, 30), BackgroundColor3 = if primary then C.accent else C.line,
+						BackgroundTransparency = if primary then 0 else 0.9, LayoutOrder = order, ZIndex = 10,
+					})
+					macCorner(button, UDim.new(1, 0))
+					macLabel(button, text, 13, Enum.FontWeight.Medium, if primary then Color3.new(1, 1, 1) else C.ink, {
+						Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 11,
+					})
+					return button
+				end
+				local copyButton = noticeButton("Copy Helper Link", 1, false)
+				local retryButton = noticeButton("Try Again", 2, true)
+				local function showNotice(title, text)
+					noticeTitle.Text, noticeText.Text = title, text
+					notice.Visible = true
+				end
+
+				-- ---- Showing where the page is ----
+				local function shortUrl(url)
+					local host = url:match("^%a[%w+.-]*://([^/?#]+)")
+					return if host then host:gsub("^www%.", "") else url
+				end
+				local loadingTween = nil
+				local function paint()
+					backIcon.ImageTransparency = if state.back then 0 else 0.65
+					forwardIcon.ImageTransparency = if state.forward then 0 else 0.65
+					if not address:IsFocused() then
+						address.Text = if going then address.Text else shortUrl(state.url)
+					end
+					fieldIcon.Image = if state.url:match("^https://") then "rbxassetid://10723434711" else I.search -- Lucide "lock"
+					win.title = if state.title ~= "" then state.title else "Safari"
+					reloadIcon.Image = if state.loading then I.close else I.reload
+					startPage.Visible = started and state.url == "" and not going
+					local loading = state.loading or going
+					if loading and not progress.Visible then
+						progress.Visible = true
+						progress.Size = UDim2.new(0, 0, 0, 2)
+						loadingTween = tween(progress, 4, {Size = UDim2.new(0.85, 0, 0, 2)}, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
+					elseif not loading and progress.Visible then
+						if loadingTween then
+							loadingTween:Cancel()
+						end
+						progress.Visible = false
+					end
+				end
+
+				-- ---- Talking to the helper ----
+				-- The page's own pixels: the picture's size on screen, at most 1024 a side
+				local function pictureSize()
+					local size = screen.AbsoluteSize
+					local w, h = math.max(200, size.X), math.max(150, size.Y)
+					local k = math.min(1, 1024 / w, 1024 / h)
+					return math.floor(w * k), math.floor(h * k)
+				end
+				local function openBrowser()
+					local w, h = pictureSize()
+					local data, response = macHelper.json(string.format("browser/open?w=%d&h=%d", w, h))
+					if not data then
+						local problem = nil
+						pcall(function()
+							problem = HttpService:JSONDecode(response.Body).error
+						end)
+						return false, problem or "The PC helper didn't answer."
+					end
+					view = Vector2.new(tonumber(data.width) or w, tonumber(data.height) or h)
+					return true
+				end
+				local function go(text)
+					text = tostring(text or ""):match("^%s*(.-)%s*$")
+					if text == "" or not started then
+						return
+					end
+					going = true
+					address.Text = text
+					paint()
+					local response = macHelper.request("browser/go?url=" .. HttpService:UrlEncode(text))
+					if response and tonumber(response.StatusCode) == 400 then
+						local problem = "Safari can't open that."
+						pcall(function()
+							problem = HttpService:JSONDecode(response.Body).error
+						end)
+						going = false
+						address.Text = ""
+						address.PlaceholderText = problem
+						task.delay(4, function()
+							address.PlaceholderText = "Search or enter website name"
+						end)
+					end
+					task.delay(1.5, function()
+						going = false
+					end)
+				end
+				local function command(path)
+					task.spawn(macHelper.request, "browser/" .. path)
+				end
+
+				-- Input goes out one request at a time, in order; mouse moves are
+				-- squashed into the newest one
+				local queue, pendingMove, sending = {}, nil, false
+				local function flush()
+					if sending then
+						return
+					end
+					sending = true
+					task.spawn(function()
+						while open and (#queue > 0 or pendingMove) do
+							local query
+							if #queue > 0 then
+								query = table.remove(queue, 1)
+							else
+								query, pendingMove = pendingMove, nil
+							end
+							macHelper.request("browser/input?" .. query)
+						end
+						sending = false
+					end)
+				end
+				local function send(query)
+					if not started then
+						return
+					end
+					if pendingMove then
+						table.insert(queue, pendingMove)
+						pendingMove = nil
+					end
+					table.insert(queue, query)
+					flush()
+				end
+				local function sendMove(query)
+					if started then
+						pendingMove = query
+						flush()
+					end
+				end
+
+				-- Where the pointer is on the page, in the page's pixels
+				local function pagePoint()
+					local mouse = UserInputService:GetMouseLocation()
+					local at, size = screenPos(screen), screen.AbsoluteSize
+					local size2 = if imageSize.X > 0 then imageSize else view
+					return math.floor(math.clamp((mouse.X - at.X) / math.max(size.X, 1), 0, 1) * size2.X),
+						math.floor(math.clamp((mouse.Y - at.Y) / math.max(size.Y, 1), 0, 1) * size2.Y)
+				end
+				local function modifiers()
+					local mods = 0
+					if UserInputService:IsKeyDown(Enum.KeyCode.LeftAlt) or UserInputService:IsKeyDown(Enum.KeyCode.RightAlt) then
+						mods += 1
+					end
+					if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl) then
+						mods += 2
+					end
+					if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift) then
+						mods += 8
+					end
+					return mods
+				end
+
+				local pressed = nil -- {button, clicks} while a mouse button is down on the page
+				local lastPress = {time = 0, x = 0, y = 0, count = 0}
+				local function press(button, code)
+					if not started or notice.Visible or startPage.Visible then
+						return
+					end
+					typer:CaptureFocus()
+					local x, y = pagePoint()
+					local now = os.clock()
+					local count = 1
+					if button == "left" and now - lastPress.time < 0.45 and math.abs(x - lastPress.x) < 6 and math.abs(y - lastPress.y) < 6 then
+						count = math.min(lastPress.count + 1, 3)
+					end
+					lastPress = {time = now, x = x, y = y, count = count}
+					pressed = {button = button, clicks = count, code = code}
+					send(string.format("kind=mouse&type=mousePressed&x=%d&y=%d&button=%s&buttons=%d&clicks=%d&mods=%d", x, y, button, code, count, modifiers()))
+				end
+				screen.MouseButton1Down:Connect(function()
+					press("left", 1)
+				end)
+				screen.MouseButton2Down:Connect(function()
+					press("right", 2)
+				end)
+				local function release(input)
+					if not pressed then
+						return
+					end
+					local kind = if pressed.button == "left" then Enum.UserInputType.MouseButton1 else Enum.UserInputType.MouseButton2
+					if input.UserInputType == kind then
+						local x, y = pagePoint()
+						send(string.format("kind=mouse&type=mouseReleased&x=%d&y=%d&button=%s&buttons=0&clicks=%d&mods=%d", x, y, pressed.button, pressed.clicks, modifiers()))
+						pressed = nil
+					end
+				end
+				table.insert(win.cleanup, UserInputService.InputEnded:Connect(release))
+				local lastMove = 0
+				table.insert(win.cleanup, UserInputService.InputChanged:Connect(function(input)
+					if input.UserInputType ~= Enum.UserInputType.MouseMovement or not started or win.minimized then
+						return
+					end
+					-- (over the page, or dragging from it)
+					local mouse = UserInputService:GetMouseLocation()
+					if not pressed and not (pointIn(screen, mouse) and frontWindow == win) then
+						return
+					end
+					local now = os.clock()
+					if now - lastMove < 1 / 40 then
+						return
+					end
+					lastMove = now
+					local x, y = pagePoint()
+					sendMove(string.format("kind=mouse&type=mouseMoved&x=%d&y=%d&button=%s&buttons=%d&mods=%d", x, y,
+						if pressed then pressed.button else "none", if pressed then pressed.code else 0, modifiers()))
+				end))
+				screen.InputChanged:Connect(function(input)
+					if input.UserInputType == Enum.UserInputType.MouseWheel and started then
+						local x, y = pagePoint()
+						send(string.format("kind=mouse&type=mouseWheel&x=%d&y=%d&dx=0&dy=%d&mods=%d", x, y, -input.Position.Z * 120, modifiers()))
+					end
+				end)
+
+				-- Typing: what lands in the hidden box goes to the page as text
+				typer:GetPropertyChangedSignal("Text"):Connect(function()
+					local text = typer.Text
+					if text == "" then
+						return
+					end
+					typer.Text = ""
+					text = text:gsub("[\r\n]", "")
+					local tabs = 0
+					text = text:gsub("\t", function()
+						tabs += 1
+						return ""
+					end)
+					if text ~= "" then
+						send("kind=text&text=" .. HttpService:UrlEncode(text))
+					end
+					for _ = 1, tabs do
+						send("kind=key&key=Tab")
+					end
+				end)
+				typer.FocusLost:Connect(function(enter)
+					if enter and open then
+						send("kind=key&key=Enter&mods=" .. modifiers())
+						task.defer(function()
+							if open then
+								typer:CaptureFocus()
+							end
+						end)
+					end
+				end)
+				local KEYS = {
+					[Enum.KeyCode.Backspace] = "Backspace", [Enum.KeyCode.Delete] = "Delete", [Enum.KeyCode.Tab] = "Tab",
+					[Enum.KeyCode.Left] = "ArrowLeft", [Enum.KeyCode.Right] = "ArrowRight", [Enum.KeyCode.Up] = "ArrowUp",
+					[Enum.KeyCode.Down] = "ArrowDown", [Enum.KeyCode.Home] = "Home", [Enum.KeyCode.End] = "End",
+					[Enum.KeyCode.PageUp] = "PageUp", [Enum.KeyCode.PageDown] = "PageDown",
+				}
+				local CONTROL_KEYS = {[Enum.KeyCode.A] = "a", [Enum.KeyCode.C] = "c", [Enum.KeyCode.X] = "x", [Enum.KeyCode.Z] = "z", [Enum.KeyCode.Y] = "y"}
+				table.insert(win.cleanup, UserInputService.InputBegan:Connect(function(input)
+					if not typer:IsFocused() then
+						return
+					end
+					local mods = modifiers()
+					if KEYS[input.KeyCode] then
+						send("kind=key&key=" .. KEYS[input.KeyCode] .. "&mods=" .. mods)
+					elseif CONTROL_KEYS[input.KeyCode] and bit32.band(mods, 2) ~= 0 then
+						send("kind=key&key=" .. CONTROL_KEYS[input.KeyCode] .. "&mods=" .. mods)
+					end
+				end))
+
+				-- ---- Toolbar buttons ----
+				backButton.MouseButton1Click:Connect(function()
+					if state.back then
+						command("back")
+					end
+				end)
+				forwardButton.MouseButton1Click:Connect(function()
+					if state.forward then
+						command("forward")
+					end
+				end)
+				reloadButton.MouseButton1Click:Connect(function()
+					if started and state.url ~= "" then
+						command(if state.loading then "stop" else "reload")
+					end
+				end)
+				address.Focused:Connect(function()
+					address.Text = state.url
+					address.TextXAlignment = Enum.TextXAlignment.Left
+					address.SelectionStart = 1
+					address.CursorPosition = #address.Text + 1
+				end)
+				address.FocusLost:Connect(function(enter)
+					address.TextXAlignment = Enum.TextXAlignment.Center
+					if enter and address.Text:match("%S") then
+						task.spawn(go, address.Text)
+					else
+						paint()
+					end
+				end)
+				for i, favorite in ipairs(SAFARI_FAVORITES) do
+					local tile = macButton(tiles, {LayoutOrder = i, ZIndex = 6})
+					local square = macNew("Frame", {
+						BackgroundColor3 = favorite[3], BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromScale(0.5, 0),
+						Size = UDim2.fromOffset(64, 64), ZIndex = 6, Parent = tile,
+					})
+					macCorner(square, 16)
+					macLabel(square, favorite[1]:sub(1, 1), 30, Enum.FontWeight.Bold, Color3.new(1, 1, 1), {
+						Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 7,
+					})
+					macLabel(tile, favorite[1], 13, Enum.FontWeight.Medium, C.ink, {
+						Position = UDim2.fromOffset(0, 72), Size = UDim2.new(1, 0, 0, 18), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 6,
+					})
+					tile.MouseButton1Click:Connect(function()
+						task.spawn(go, favorite[2])
+					end)
+				end
+
+				-- ---- Pictures and state, while the window is open ----
+				local function runPictures()
+					local misses = 0
+					while open and started do
+						local response = macHelper.request("browser/frame?after=" .. seq .. "&wait=0.5")
+						if not open or not started then
+							break
+						end
+						local code = response and tonumber(response.StatusCode)
+						if code == 200 then
+							misses = 0
+							local w, h = tonumber(header(response, "x-width")), tonumber(header(response, "x-height"))
+							local body = response.Body
+							if w and h and type(body) == "string" and #body == w * h * 4 then
+								if not image or imageSize.X ~= w or imageSize.Y ~= h then
+									if image then
+										image:Destroy()
+									end
+									local ok, made = pcall(function()
+										return AssetService:CreateEditableImage({Size = Vector2.new(w, h)})
+									end)
+									image = if ok then made else nil
+									imageSize = if ok then Vector2.new(w, h) else Vector2.zero
+									if image then
+										screen.ImageContent = Content.fromObject(image)
+									end
+								end
+								if image then
+									image:WritePixelsBuffer(Vector2.zero, imageSize, buffer.fromstring(body))
+								end
+								seq = tonumber(header(response, "x-seq")) or seq
+							end
+						elseif code == 204 then
+							misses = 0
+							-- (a helper started again counts from 0)
+							local newest = tonumber(header(response, "x-seq"))
+							if newest and newest < seq then
+								seq = -1
+							end
+						else
+							misses += 1
+							if misses >= 6 then
+								started = false
+								showNotice("Safari lost the PC helper", "It stopped answering. Start <b>macos_helper.py</b> again, then press Try Again.")
+								break
+							end
+							task.wait(0.5)
+						end
+					end
+				end
+				local function runState()
+					while open and started do
+						local data = macHelper.json("browser/state")
+						if not open or not started then
+							break
+						end
+						if data then
+							state.url = tostring(data.url or "")
+							state.title = tostring(data.title or "")
+							state.loading = data.loading == true
+							state.back, state.forward = data.back == true, data.forward == true
+							if state.url ~= "" then
+								going = false
+							end
+							paint()
+						end
+						task.wait(0.35)
+					end
+				end
+
+				local function start()
+					notice.Visible = false
+					startPage.Visible = true
+					startStatus.Text = "Starting Safari…"
+					local ping = macHelper.json("ping")
+					if not open then
+						return
+					end
+					if not ping then
+						showNotice("Safari needs the PC helper", "Roblox can't show web pages by itself, so a small program on your PC runs a real browser for it. "
+							.. "Install Python, download <b>macos_helper.py</b> from the macOS in Roblox repo and run <b>python macos_helper.py</b>. "
+							.. "It uses Microsoft Edge or Google Chrome.")
+						return
+					elseif (tonumber(ping.version) or 1) < 3 then
+						showNotice("Update the PC helper", "This helper is the old YouTube helper. Download <b>macos_helper.py</b> from the macOS in Roblox repo and run it instead.")
+						return
+					elseif ping.browser == false then
+						showNotice("Safari needs a browser", "The PC helper uses Microsoft Edge or Google Chrome to show pages, and found neither on this PC.")
+						return
+					end
+					local ok, problem = openBrowser()
+					if not open then
+						return
+					end
+					if not ok then
+						showNotice("Safari couldn't start", tostring(problem))
+						return
+					end
+					started = true
+					startStatus.Text = ""
+					seq = -1
+					task.spawn(runPictures)
+					task.spawn(runState)
+					if args.url then
+						go(args.url)
+						args.url = nil
+					end
+				end
+
+				-- A new size for the page when the window changes size (after a moment)
+				local resizeId = 0
+				screen:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+					resizeId += 1
+					local id = resizeId
+					task.delay(0.4, function()
+						if id == resizeId and open and started then
+							local w, h = pictureSize()
+							if w ~= view.X or h ~= view.Y then
+								openBrowser()
+							end
+						end
+					end)
+				end)
+				copyButton.MouseButton1Click:Connect(function()
+					pcall(setclipboard, MAC_HELPER_FILE)
+					noticeTitle.Text = "Link copied"
+				end)
+				retryButton.MouseButton1Click:Connect(function()
+					task.spawn(start)
+				end)
+				-- Opened again with a page (Ask, or a link from another app)
+				function win.handle(request)
+					if request.url then
+						if started then
+							task.spawn(go, request.url)
+						else
+							args.url = request.url
+						end
+					end
+				end
+				function win.canFullscreen()
+					return true
+				end
+				table.insert(win.cleanup, function()
+					open = false
+					started = false
+					if image then
+						image:Destroy()
+						image = nil
+					end
+					-- (the helper closes its browser, so it isn't left drawing pages)
+					task.spawn(macHelper.request, "browser/close")
+				end)
+				paint()
+				task.spawn(start)
+			end,
+		})
+	end
+
+	-- ---------- Desktop icons ----------
+	-- What's in the workspace's Desktop folder, down the right side of the
+	-- screen like a Mac's. Double-click opens; drag an icon to move it (where
+	-- each one goes is remembered), onto a folder to put it inside, or onto the
+	-- Trash in the Dock. Right-click for New Folder, New Text File and the rest.
+	do
+		local ICON_W, ICON_H = 92, 100
+		local iconLayer = macNew("Frame", {Name = "DesktopIcons", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 1, Parent = root})
+		-- (its empty part takes right-clicks, and clicks that deselect)
+		local backdrop = macButton(iconLayer, {Size = UDim2.fromScale(1, 1), ZIndex = 1})
+		local icons = {} -- path -> {entry, button, label, highlight}
+		local selected = nil
+		local renameWhenListed = nil
+		local drag = nil -- {icon, start (mouse), origin (points), moved, target}
+		pcall(function()
+			if not isfolder(MAC_DESKTOP_FOLDER) then
+				makefolder(MAC_DESKTOP_FOLDER)
+			end
+		end)
+		local function positions()
+			if type(macSettings.desktopIcons) ~= "table" then
+				macSettings.desktopIcons = {}
+			end
+			return macSettings.desktopIcons
+		end
+		-- Where the index-th icon goes by itself (0 = top right, then down)
+		local function spot(index)
+			local top = D.menuHeight + 12
+			local rows = math.max(1, math.floor((dockTop() - top - 8) / ICON_H))
+			return Vector2.new(screenW - 14 - (index // rows + 1) * ICON_W, top + (index % rows) * ICON_H)
+		end
+
+		local function paint(icon, on)
+			icon.highlight.BackgroundTransparency = if on then 0.72 else 1
+			icon.label.BackgroundTransparency = if on then 0 else 1
+		end
+		local function select(icon)
+			if selected and selected ~= icon and selected.button.Parent then
+				paint(selected, false)
+			end
+			selected = icon
+			if icon then
+				paint(icon, true)
+			end
+		end
+
+		-- A folder (blue, with a tab) or a page (with its kind on it), drawn
+		-- with frames; a picture shows itself
+		local function drawIcon(holder, entry)
+			local ext = macExtension(entry.name)
+			if entry.folder then
+				local back = macNew("Frame", {BackgroundColor3 = Color3.fromRGB(70, 150, 230), BorderSizePixel = 0, Position = UDim2.fromOffset(5, 8), Size = UDim2.fromOffset(22, 12), ZIndex = 3, Parent = holder})
+				macCorner(back, 3)
+				local body = macNew("Frame", {BackgroundColor3 = Color3.fromRGB(84, 164, 240), BorderSizePixel = 0, Position = UDim2.fromOffset(3, 13), Size = UDim2.fromOffset(54, 38), ZIndex = 3, Parent = holder})
+				macCorner(body, 5)
+				local front = macNew("Frame", {BackgroundColor3 = Color3.fromRGB(120, 196, 255), BorderSizePixel = 0, Position = UDim2.fromOffset(3, 19), Size = UDim2.fromOffset(54, 32), ZIndex = 4, Parent = holder})
+				macCorner(front, 5)
+				macNew("UIGradient", {
+					Rotation = 90, Parent = front,
+					Color = ColorSequence.new(Color3.fromRGB(150, 212, 255), Color3.fromRGB(96, 178, 248)),
+				})
+				return
+			end
+			if MAC_IMAGE_EXTENSIONS[ext] then
+				local ok, asset = pcall(macCustomAsset, entry.path)
+				if ok then
+					local picture = macNew("ImageLabel", {
+						BackgroundTransparency = 1, Image = asset, ScaleType = Enum.ScaleType.Fit, AnchorPoint = Vector2.new(0.5, 0.5),
+						Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(56, 52), ZIndex = 3, Parent = holder,
+					})
+					return picture
+				end
+			end
+			local page = macNew("Frame", {
+				BackgroundColor3 = Color3.fromRGB(252, 252, 253), BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(42, 52), ZIndex = 3, Parent = holder,
+			})
+			macCorner(page, 4)
+			macStroke(page, Color3.new(0, 0, 0), 0.82, 1)
+			if MAC_TEXT_EXTENSIONS[ext] then
+				for i = 0, 4 do
+					macNew("Frame", {
+						BackgroundColor3 = Color3.fromRGB(196, 196, 202), BorderSizePixel = 0, Position = UDim2.fromOffset(7, 8 + i * 5),
+						Size = UDim2.fromOffset(if i == 4 then 16 else 28, 2), ZIndex = 4, Parent = page,
+					})
+				end
+			else
+				local _, glyph = macFileKind(entry.name, false)
+				macImage(page, glyph, 20, if MAC_AUDIO_EXTENSIONS[ext] then Color3.fromRGB(250, 45, 85) else Color3.fromRGB(120, 120, 128), {
+					AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromOffset(21, 9), ZIndex = 4,
+				})
+			end
+			if ext ~= "" then
+				macLabel(page, ext:upper():sub(1, 4), 9, Enum.FontWeight.Bold, Color3.fromRGB(120, 120, 128), {
+					AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -4), Size = UDim2.fromOffset(40, 11),
+					TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 4,
+				})
+			end
+		end
+
+		local refresh
+		local function iconMenu(icon)
+			select(icon)
+			local entry = icon.entry
+			showContextMenu({
+				{"Open", function()
+					openItem(entry.path, entry.folder)
+				end},
+				"-",
+				{"Rename", function()
+					if icon.label.Parent then
+						beginRename(icon.label, entry.path, function(renamed)
+							if renamed then
+								local all = positions()
+								all[macFiles.name(renamed)] = all[entry.name]
+								all[entry.name] = nil
+								saveMacSettings()
+								refresh()
+							end
+						end)
+					end
+				end},
+				{"Duplicate", function()
+					local copy, problem = macFiles.duplicate(entry.path)
+					if not copy then
+						notify({app = "finder", title = "Couldn't duplicate “" .. entry.name .. "”", text = problem})
+					end
+				end},
+				{"Copy Path", function()
+					pcall(setclipboard, entry.path)
+				end},
+				"-",
+				{"Move to Trash", function()
+					trashItem(entry.path)
+				end},
+			})
+		end
+		local function makeNew(kind)
+			local ok, path = pcall(if kind == "folder" then macFiles.newFolder else macFiles.newTextFile, MAC_DESKTOP_FOLDER)
+			if not ok then
+				notify({app = "finder", title = "Couldn't make it on the desktop", text = tostring(path)})
+				return
+			end
+			-- (where the pointer was, when made from the desktop's menu)
+			if desktopFiles.placeNext then
+				positions()[macFiles.name(path)] = {desktopFiles.placeNext.X, desktopFiles.placeNext.Y}
+				desktopFiles.placeNext = nil
+				saveMacSettings()
+			end
+			renameWhenListed = path
+			refresh()
+		end
+		desktopFiles.makeNew = makeNew
+		desktopFiles.selected = function()
+			return selected and selected.button.Parent and selected.entry or nil
+		end
+		desktopFiles.rename = function()
+			if selected and selected.label.Parent then
+				local entry = selected.entry
+				beginRename(selected.label, entry.path, function(renamed)
+					if renamed then
+						local all = positions()
+						all[macFiles.name(renamed)] = all[entry.name]
+						all[entry.name] = nil
+						saveMacSettings()
+						refresh()
+					end
+				end)
+			end
+		end
+
+		-- Roblox can pass a click on a window's content (Masters', say) down to
+		-- buttons underneath, so the desktop only takes clicks no window covers
+		local function underWindow()
+			local mouse = UserInputService:GetMouseLocation()
+			for _, win in ipairs(windows) do
+				if not win.closed and not win.minimized and win.frame.Visible and win.frame.Parent and pointIn(win.frame, mouse) then
+					return true
+				end
+			end
+			return false
+		end
+		backdrop.MouseButton1Click:Connect(function()
+			if not underWindow() then
+				select(nil)
+			end
+		end)
+		backdrop.MouseButton2Click:Connect(function()
+			if underWindow() then
+				return
+			end
+			select(nil)
+			-- (new things go where you right-clicked; outside the window the
+			-- pointer reads as -1, -1, and they take the next free spot instead)
+			local mouse = UserInputService:GetMouseLocation()
+			local at = if mouse.X >= 0 and mouse.Y >= 0
+				then Vector2.new(math.clamp(mouse.X / s - ICON_W / 2, 0, screenW - ICON_W), math.clamp(mouse.Y / s - 30, D.menuHeight, dockTop() - ICON_H))
+				else nil
+			showContextMenu({
+				{"New Folder", function()
+					desktopFiles.placeNext = at
+					makeNew("folder")
+				end},
+				{"New Text File", function()
+					desktopFiles.placeNext = at
+					makeNew("text")
+				end},
+				"-",
+				{"Open Desktop in Finder", function()
+					openApp("finder", {path = MAC_DESKTOP_FOLDER, newWindow = true})
+				end},
+				{"Clean Up", function()
+					macSettings.desktopIcons = {}
+					saveMacSettings()
+					refresh()
+				end},
+				"-",
+				{"Change Wallpaper…", function()
+					openApp("settings", {pane = "Wallpaper"})
+				end},
+			})
+		end)
+
+		-- What an icon being dragged is over: a folder icon or the Trash
+		local function dropTarget(point)
+			local trash = dockItems.trash
+			if trash and trash.button.Parent and pointIn(trash.button, point) then
+				return "trash"
+			end
+			for _, icon in pairs(icons) do
+				if icon ~= drag.icon and icon.entry.folder and pointIn(icon.button, point) then
+					return icon
+				end
+			end
+			return nil
+		end
+		connect(UserInputService.InputChanged, function(input)
+			if not drag or input.UserInputType ~= Enum.UserInputType.MouseMovement then
+				return
+			end
+			local mouse = UserInputService:GetMouseLocation()
+			local delta = (mouse - drag.start) / s
+			if not drag.moved and delta.Magnitude < 4 then
+				return
+			end
+			drag.moved = true
+			drag.icon.button.Position = UDim2.fromOffset(drag.origin.X + delta.X, drag.origin.Y + delta.Y)
+			drag.icon.button.ZIndex = 5
+			local target = dropTarget(mouse)
+			if target ~= drag.target then
+				if type(drag.target) == "table" and drag.target.button.Parent then
+					paint(drag.target, false)
+				end
+				drag.target = target
+				if type(target) == "table" then
+					target.highlight.BackgroundTransparency = 0.6
+				end
+			end
+		end)
+		connect(UserInputService.InputEnded, function(input)
+			if not drag or input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+				return
+			end
+			local current = drag
+			drag = nil
+			if not current.moved then
+				return
+			end
+			local icon, target = current.icon, current.target
+			icon.button.ZIndex = 2
+			if target == "trash" then
+				if not trashItem(icon.entry.path) then
+					refresh()
+				end
+			elseif type(target) == "table" then
+				paint(target, false)
+				local moved, problem = macFiles.move(icon.entry.path, macFiles.join(target.entry.path, icon.entry.name))
+				if not moved then
+					notify({app = "finder", title = "Couldn't move “" .. icon.entry.name .. "”", text = problem})
+					refresh()
+				end
+			else
+				local p = icon.button.Position
+				positions()[icon.entry.name] = {
+					math.clamp(p.X.Offset, 0, math.max(0, screenW - ICON_W)), math.clamp(p.Y.Offset, D.menuHeight, math.max(D.menuHeight, dockTop() - ICON_H)),
+				}
+				saveMacSettings()
+				refresh()
+			end
+		end)
+
+		local lastFingerprint = nil
+		function refresh()
+			if not alive then
+				return
+			end
+			local keep = selected and selected.entry.path
+			selected = nil
+			for _, icon in pairs(icons) do
+				icon.button:Destroy()
+			end
+			table.clear(icons)
+			local ok, entries = pcall(macFiles.list, MAC_DESKTOP_FOLDER)
+			entries = if ok then entries else {}
+			local names = {}
+			local saved = positions()
+			local index = 0
+			for _, entry in ipairs(entries) do
+				table.insert(names, entry.name)
+				local place = saved[entry.name]
+				local at
+				if type(place) == "table" and tonumber(place[1]) and tonumber(place[2]) then
+					at = Vector2.new(math.clamp(tonumber(place[1]), 0, math.max(0, screenW - ICON_W)), math.clamp(tonumber(place[2]), D.menuHeight, math.max(D.menuHeight, dockTop() - ICON_H)))
+				else
+					at = spot(index)
+					index += 1
+				end
+				local button = macButton(iconLayer, {Position = UDim2.fromOffset(at.X, at.Y), Size = UDim2.fromOffset(ICON_W, ICON_H), ZIndex = 2})
+				local highlight = macNew("Frame", {
+					BackgroundColor3 = Color3.fromRGB(20, 20, 24), BackgroundTransparency = 1, BorderSizePixel = 0,
+					AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 2), Size = UDim2.fromOffset(66, 60), ZIndex = 2, Parent = button,
+				})
+				macCorner(highlight, 8)
+				local holder = macNew("Frame", {
+					BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 4), Size = UDim2.fromOffset(60, 56),
+					ZIndex = 3, Parent = button,
+				})
+				drawIcon(holder, entry)
+				local label = macLabel(button, entry.name, 12, Enum.FontWeight.Medium, Color3.new(1, 1, 1), {
+					AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 64), Size = UDim2.fromOffset(ICON_W - 4, 32),
+					TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true,
+					TextTruncate = Enum.TextTruncate.AtEnd, BackgroundColor3 = C.accent, BackgroundTransparency = 1,
+					TextStrokeColor3 = Color3.new(0, 0, 0), TextStrokeTransparency = 0.65, ZIndex = 3,
+				})
+				macCorner(label, 4)
+				local icon = {entry = entry, button = button, label = label, highlight = highlight}
+				icons[entry.path] = icon
+				local lastClick = 0
+				button.MouseButton1Down:Connect(function()
+					if underWindow() then
+						return
+					end
+					local now = os.clock()
+					if selected == icon and now - lastClick < 0.4 then
+						drag = nil
+						openItem(entry.path, entry.folder)
+						return
+					end
+					lastClick = now
+					select(icon)
+					drag = {icon = icon, start = UserInputService:GetMouseLocation(), origin = at, moved = false}
+				end)
+				button.MouseButton2Click:Connect(function()
+					if not underWindow() then
+						iconMenu(icon)
+					end
+				end)
+				if keep == entry.path then
+					select(icon)
+				end
+			end
+			lastFingerprint = table.concat(names, "\n")
+			if renameWhenListed and icons[renameWhenListed] then
+				local icon = icons[renameWhenListed]
+				renameWhenListed = nil
+				select(icon)
+				task.defer(beginRename, icon.label, icon.entry.path, function(renamed)
+					if renamed then
+						local all = positions()
+						all[macFiles.name(renamed)] = all[icon.entry.name]
+						all[icon.entry.name] = nil
+						saveMacSettings()
+						refresh()
+					end
+				end)
+			end
+		end
+		local stopFiles = macFiles.onChange(function()
+			if not drag and not renaming then
+				refresh()
+			end
+		end)
+		table.insert(layoutCallbacks, function()
+			if not drag and not renaming then
+				refresh()
+			end
+		end)
+		-- (and changes made some other way: Terminal, Ask or another script)
+		task.spawn(function()
+			while alive do
+				task.wait(2)
+				if alive and not drag and not renaming then
+					local ok, entries = pcall(macFiles.list, MAC_DESKTOP_FOLDER)
+					local names = {}
+					for _, entry in ipairs(ok and entries or {}) do
+						table.insert(names, entry.name)
+					end
+					if table.concat(names, "\n") ~= lastFingerprint then
+						refresh()
+					end
+				end
+			end
+			stopFiles()
+		end)
+		refresh()
 	end
 
 	-- ---------- Notifications ----------
@@ -13737,10 +17197,11 @@ In "notes", say in one or two short sentences what you changed.]]
 	-- line of text. It slides in, stays 5 seconds, and clicking it runs
 	-- `spec.onClick`. Banners stack downward.
 	local banners = {}
-	local function notify(spec)
+	function notify(spec)
 		if not alive then
 			return
 		end
+		macSounds.play(macSounds.notify, 0.6)
 		local app = nil
 		for _, candidate in ipairs(MAC_APPS) do
 			if candidate.id == spec.app then
@@ -14937,7 +18398,7 @@ In "notes", say in one or two short sentences what you changed.]]
 		openWindow({
 			app = "preview", title = name, width = 560, height = 440, background = C.preview, minWidth = 300, minHeight = 240,
 			build = function(win)
-				local ok, id = pcall(getcustomasset, args.path)
+				local ok, id = pcall(macCustomAsset, args.path)
 				if ok then
 					macNew("ImageLabel", {
 						BackgroundTransparency = 1, Image = id, ScaleType = Enum.ScaleType.Fit,
@@ -15126,17 +18587,21 @@ In "notes", say in one or two short sentences what you changed.]]
 					local function paint()
 						local state = macReadNetwork()
 						toggle.set(state.wifiOn)
+						toggle.button.Visible = not state.real
 						glyph.set(state, true)
-						name.Text = if state.wifiOn then macGameName() else "Ethernet"
+						name.Text = macNetworkName(state)
 						dot.BackgroundColor3 = if state.connected then Color3.fromRGB(52, 199, 89) else Color3.fromRGB(190, 190, 196)
 						status.Text = if state.connected then "Connected" else "Not Connected"
 						ping.Text = if state.ping and state.connected then state.ping .. " ms" else "—"
 						signal.Text = if not state.connected then "None"
+							elseif state.real and not state.wifiOn then "Wired"
+							elseif state.real and state.signal then state.signal .. "% (" .. ({[0] = "Poor", "Fair", "Good", "Excellent"})[state.bars] .. ")"
 							else ({[0] = "Poor", "Fair", "Good", "Excellent"})[state.bars]
 						players.Text = #Players:GetPlayers() .. " of " .. Players.MaxPlayers
 					end
 					paint()
 					pane.Destroying:Connect(macOnNetwork(paint))
+					pane.Destroying:Connect(macHelper.onChange(paint))
 					task.spawn(function()
 						while pane.Parent do
 							task.wait(1)
@@ -15149,11 +18614,50 @@ In "notes", say in one or two short sentences what you changed.]]
 
 				panes.Battery = function(pane)
 					local rows = group(pane, 0, 3)
-					valueRow(rows[1], "Battery Level", "Unknown")
-					valueRow(rows[2], "Power Source", "Unknown")
-					valueRow(rows[3], "Battery Health", "Unknown")
-					macLabel(pane, "Roblox doesn't let games read your battery, so its level and power source can't be shown.", 13, Enum.FontWeight.Regular, C.inkSoft, {
-						Position = UDim2.fromOffset(20, 130), Size = UDim2.new(1, -40, 0, 36), TextWrapped = true,
+					local level = valueRow(rows[1], "Battery Level", "Unknown")
+					local source = valueRow(rows[2], "Power Source", "Unknown")
+					local left = valueRow(rows[3], "Time Remaining", "Unknown")
+					local note = macLabel(pane, "", 13, Enum.FontWeight.Regular, C.inkSoft, {
+						Position = UDim2.fromOffset(20, 130), Size = UDim2.new(1, -40, 0, 54), TextWrapped = true,
+						TextYAlignment = Enum.TextYAlignment.Top,
+					})
+					local function paint()
+						local battery = macHelper.battery()
+						level.Text = macBatteryText(battery)
+						if type(battery) == "table" then
+							local minutes = tonumber(battery.minutes_left)
+							source.Text = (if battery.plugged then "Power Adapter" else "Battery") .. (if battery.saver then " (Battery Saver)" else "")
+							left.Text = if battery.charging then "Charging" elseif battery.plugged then "Plugged in"
+								elseif minutes then string.format("%d:%02d", minutes // 60, minutes % 60) else "Working it out…"
+							note.Text = "Your PC's battery, from the PC helper."
+						elseif battery == false then
+							source.Text, left.Text = "Power Adapter", "—"
+							note.Text = "Your PC has no battery (it runs on power from the wall), so the menu bar doesn't show one."
+						else
+							source.Text, left.Text = "Unknown", "Unknown"
+							note.Text = "Roblox doesn't let games read your battery. Run the PC helper (macos_helper.py from the macOS in Roblox repo) to see your PC's."
+						end
+					end
+					paint()
+					pane.Destroying:Connect(macHelper.onChange(paint))
+				end
+
+				-- Roblox: its buttons in the top-left corner
+				panes.Roblox = function(pane)
+					local row = group(pane, 0, 1)[1]
+					macLabel(row, "Hide Roblox's buttons", 14, Enum.FontWeight.Regular, C.ink, {Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -80, 1, 0)})
+					local toggle = macToggle(row, macSettings.hideTopBar == true, function(on)
+						macSettings.hideTopBar = on
+						saveMacSettings()
+						macTopBar.set(on)
+						layoutMenuLeft()
+					end)
+					toggle.button.AnchorPoint = Vector2.new(1, 0.5)
+					toggle.button.Position = UDim2.new(1, -14, 0.5, 0)
+					macLabel(pane, "Hides Roblox's menu, chat and voice buttons in the top-left corner while macOS is up, so the menu bar starts at the edge. "
+						.. "Roblox's keys keep working: Esc still opens Roblox's menu (Leave, Respawn), even if macOS stops responding. "
+						.. "The buttons come back when you turn this off, while macOS sleeps and when it shuts down.", 13, Enum.FontWeight.Regular, C.inkSoft, {
+						Position = UDim2.fromOffset(20, 50), Size = UDim2.new(1, -40, 0, 72), TextWrapped = true,
 						TextYAlignment = Enum.TextYAlignment.Top,
 					})
 				end
@@ -15352,8 +18856,9 @@ In "notes", say in one or two short sentences what you changed.]]
 				paneButton("Wi-Fi", MACOS_ICONS.wifi, Color3.fromRGB(90, 170, 255), Color3.fromRGB(0, 110, 245), 1)
 				paneButton("Battery", I.battery, Color3.fromRGB(120, 220, 120), Color3.fromRGB(40, 175, 70), 2)
 				paneButton("General", I.settings, Color3.fromRGB(176, 178, 186), Color3.fromRGB(112, 114, 124), 3)
+				paneButton("Roblox", I.eyeOff, Color3.fromRGB(90, 90, 98), Color3.fromRGB(40, 40, 46), 4)
 				-- Appearance's icon: a circle, half white and half black
-				paneButton("Appearance", nil, Color3.fromRGB(70, 70, 76), Color3.fromRGB(28, 28, 32), 4, function(tile)
+				paneButton("Appearance", nil, Color3.fromRGB(70, 70, 76), Color3.fromRGB(28, 28, 32), 5, function(tile)
 					local circle = macNew("Frame", {
 						BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
 						Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(12, 12), Parent = tile,
@@ -15368,14 +18873,14 @@ In "notes", say in one or two short sentences what you changed.]]
 						Parent = circle,
 					})
 				end)
-				paneButton("Wallpaper", I.image, Color3.fromRGB(90, 200, 250), Color3.fromRGB(0, 122, 255), 5)
+				paneButton("Wallpaper", I.image, Color3.fromRGB(90, 200, 250), Color3.fromRGB(0, 122, 255), 6)
 				-- Ask's icon: Claude's orb on black
-				paneButton("Ask", nil, Color3.fromRGB(44, 44, 52), Color3.fromRGB(14, 14, 18), 6, function(tile)
+				paneButton("Ask", nil, Color3.fromRGB(44, 44, 52), Color3.fromRGB(14, 14, 18), 7, function(tile)
 					local orb = ask.orb(tile, 14)
 					orb.AnchorPoint = Vector2.new(0.5, 0.5)
 					orb.Position = UDim2.fromScale(0.5, 0.5)
 				end)
-				paneButton("About", I.info, Color3.fromRGB(176, 178, 186), Color3.fromRGB(112, 114, 124), 7)
+				paneButton("About", I.info, Color3.fromRGB(176, 178, 186), Color3.fromRGB(112, 114, 124), 8)
 				win.showPane = function(name)
 					if panes[name] then
 						showPane(name)
@@ -15516,9 +19021,9 @@ In "notes", say in one or two short sentences what you changed.]]
 		local paneWords = {
 			["Wi-Fi"] = "wifi internet network ping", Battery = "power", General = "startup screen redownload assets",
 			Appearance = "dark mode light mode theme", Wallpaper = "background desktop 3d scene", Ask = "claude ai api key siri",
-			About = "version",
+			About = "version", Roblox = "top bar topbar buttons hide menu chat voice escape",
 		}
-		for _, pane in ipairs({"Wi-Fi", "Battery", "General", "Appearance", "Wallpaper", "Ask", "About"}) do
+		for _, pane in ipairs({"Wi-Fi", "Battery", "General", "Roblox", "Appearance", "Wallpaper", "Ask", "About"}) do
 			table.insert(spotlightItems, {title = pane, kind = "System Settings", keywords = paneWords[pane], tile = settingsTile, action = function()
 				openApp("settings", {pane = pane})
 			end})
@@ -16537,7 +20042,7 @@ In "notes", say in one or two short sentences what you changed.]]
 					ensureMacFolder()
 					writefile(path, edgeGlowPng())
 				end
-				return getcustomasset(path)
+				return macCustomAsset(path)
 			end
 			-- The ripple that spreads through an answer as it arrives: a soft
 			-- white ring (tinted by a gradient) with a faint glow inside it
@@ -16565,7 +20070,7 @@ In "notes", say in one or two short sentences what you changed.]]
 					ensureMacFolder()
 					writefile(path, ripplePng())
 				end
-				return getcustomasset(path)
+				return macCustomAsset(path)
 			end
 
 			-- The same colors, deeper, so they hold up over a bright wallpaper
@@ -16871,7 +20376,7 @@ In "notes", say in one or two short sentences what you changed.]]
 			end
 			local TOOLS = [==[[
 {"name":"get_desktop_state","description":"What's on the screen now: the open windows (front first, with the ids window_action takes), the focused one, Light or Dark appearance, the background, Wi-Fi and ping, what Music is playing, the time and the screen size.","input_schema":{"type":"object","properties":{}}},
-{"name":"open_app","description":"Opens an app, or brings it to the front if it's already open. trash opens the Trash in Finder; about opens About This Mac.","input_schema":{"type":"object","properties":{"app":{"type":"string","enum":["finder","notes","chat","terminal","music","lyrics","youtube","timer","settings","trash","about"]},"settings_pane":{"type":"string","enum":["Wi-Fi","Battery","General","Appearance","Wallpaper","Ask","About"],"description":"For settings: which pane to show."}},"required":["app"]}},
+{"name":"open_app","description":"Opens an app, or brings it to the front if it's already open. trash opens the Trash in Finder; about opens About This Mac. safari is a real web browser (it needs the PC helper running on the user's PC); give it a url to open a page or a search.","input_schema":{"type":"object","properties":{"app":{"type":"string","enum":["finder","notes","chat","terminal","music","lyrics","youtube","safari","timer","settings","trash","about"]},"settings_pane":{"type":"string","enum":["Wi-Fi","Battery","General","Appearance","Wallpaper","Roblox","Ask","About"],"description":"For settings: which pane to show."},"url":{"type":"string","description":"For safari: a web address, or words to search for."}},"required":["app"]}},
 {"name":"window_action","description":"Focuses, closes, minimizes, restores (un-minimizes) or zooms a window. Window ids come from get_desktop_state.","input_schema":{"type":"object","properties":{"window_id":{"type":"integer"},"action":{"type":"string","enum":["focus","close","minimize","restore","zoom"]}},"required":["window_id","action"]}},
 {"name":"list_folder","description":"Lists a folder in the workspace (what Finder shows). Paths are relative to the workspace with forward slashes; an empty path is the workspace itself.","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
 {"name":"search_files","description":"Finds files and folders in the workspace (a few levels deep) whose names contain the text.","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
@@ -16883,8 +20388,8 @@ In "notes", say in one or two short sentences what you changed.]]
 {"name":"system_action","description":"Locks the screen, or shows the user the confirmation for Sleep, Restart or Shut Down (they can cancel). If it goes ahead, that's the end of your turn.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["lock_screen","sleep","restart","shut_down"]}},"required":["action"]}},
 {"name":"copy_to_clipboard","description":"Puts text on the user's clipboard.","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},
 {"name":"start_timer","description":"Starts a countdown in the Timer app. When it's done the user hears a chime and sees a banner.","input_schema":{"type":"object","properties":{"seconds":{"type":"integer","description":"How long, in seconds (1 to 86399)."}},"required":["seconds"]}},
-{"name":"youtube","description":"Opens the YouTube app on a search or a YouTube link. With play true it plays the top result (or the link). kind picks videos, Shorts or live streams. Watching needs the YouTube helper running on the user's PC; if it isn't, the app shows how to start it.","input_schema":{"type":"object","properties":{"query":{"type":"string","description":"What to search for, or a YouTube link."},"kind":{"type":"string","enum":["video","shorts","live"]},"play":{"type":"boolean"}},"required":["query"]}},
-{"name":"lyric_studio","description":"Works in Lyric Studio (opening it if needed), the app where songs in Music get synced lyrics and covers. status: the open song, its lyric lines with their times, its covers, whether it was cleaned up, and every song. open_song: opens a song (song: part of its name). clean_up: has Claude Sonnet 5.5 fix the open song's lines (one sung phrase a line, misheard words fixed, the timing kept); note says anything else to fix. It costs the user a few cents, isn't saved until save, and the user can press Undo Clean Up. save: saves the open song's lyrics, so Music shows them. find_covers: looks up album covers online (query, or else the song's title and artist) and shows them in Lyric Studio for the user to choose from; target category sets the category's cover instead of the song's (category: its name, else the open song's). It returns once the user saves a cover or closes the panel. publish: shows the user Lyric Studio's Upload panel for the open song (its audio, lyrics and covers go to the public macOS in Roblox repo on GitHub, for everyone); nothing is uploaded unless the user presses Upload there, and only the repo's owner can.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["status","open_song","clean_up","save","find_covers","publish"]},"song":{"type":"string","description":"For open_song."},"note":{"type":"string","description":"For clean_up: what else to fix, like a name the singer says."},"query":{"type":"string","description":"For find_covers: what to search for."},"target":{"type":"string","enum":["song","category"],"description":"For find_covers."},"category":{"type":"string","description":"For find_covers with target category."}},"required":["action"]}}
+{"name":"youtube","description":"Opens the YouTube app on a search or a YouTube link. With play true it plays the top result (or the link). kind picks videos, Shorts or live streams. Watching needs the PC helper (macos_helper.py) running on the user's PC; if it isn't, the app shows how to start it.","input_schema":{"type":"object","properties":{"query":{"type":"string","description":"What to search for, or a YouTube link."},"kind":{"type":"string","enum":["video","shorts","live"]},"play":{"type":"boolean"}},"required":["query"]}},
+{"name":"lyric_studio","description":"Works in Lyric Studio (opening it if needed), the app where songs in Music get synced lyrics and covers. status: the open song, its lyric lines with their times, its covers, whether it was cleaned up, and every song. open_song: opens a song (song: part of its name). clean_up: has Claude Sonnet 5.5 fix the open song's lines (one sung phrase a line, misheard words fixed, the timing kept); note says anything else to fix. It costs the user a few cents and also marks instrumental breaks (••• in Music). Lyric Studio saves changes by itself a moment later; the user can press Undo Clean Up, or Revert for the lyrics from when the song was opened. save: saves the open song's lyrics right away (changes also save themselves within a couple of seconds), so Music shows them. find_covers: looks up covers online (query, or else the song's title and artist) and shows them in Lyric Studio for the user to choose from: source albums (the default) searches album covers on iTunes and Deezer, source web searches pictures on the whole web (for songs with no album, like ones from YouTube or Roblox, or when the user asks for a picture of something); target category sets the category's cover instead of the song's (category: its name, else the open song's). It returns once the user saves a cover or closes the panel. publish: shows the user Lyric Studio's Upload panel for the open song (its audio, lyrics and covers go to the public macOS in Roblox repo on GitHub, for everyone); nothing is uploaded unless the user presses Upload there, and only the repo's owner can.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["status","open_song","clean_up","save","find_covers","publish"]},"song":{"type":"string","description":"For open_song."},"note":{"type":"string","description":"For clean_up: what else to fix, like a name the singer says."},"query":{"type":"string","description":"For find_covers: what to search for."},"target":{"type":"string","enum":["song","category"],"description":"For find_covers."},"source":{"type":"string","enum":["albums","web"],"description":"For find_covers: album covers (the default for covers) or any picture on the web (the default for listening images)."},"image":{"type":"string","enum":["cover","listening"],"description":"For find_covers: the cover (default; the square picture in lists and the player) or the listening image (any shape, shown behind the lyrics while the song plays)."},"category":{"type":"string","description":"For find_covers with target category."}},"required":["action"]}}
 ]]==]
 			-- What the panel says while each tool runs
 			local working = {
@@ -16909,7 +20414,7 @@ In "notes", say in one or two short sentences what you changed.]]
 						.. player.DisplayName .. " (@" .. player.Name .. ").",
 					"",
 					if useTools then "You can see and use this macOS with your tools: open apps (Finder, Notes, Chat, Terminal, Music, Lyric Studio, YouTube, Timer, System Settings), play YouTube videos, Shorts and live streams, set timers, arrange windows, list, search, read, write and open files in the executor's workspace folder (what Finder shows), play music, work on songs' lyrics and covers in Lyric Studio, change settings and copy text. When the user asks you to do something on the computer, do it with the tools, then say briefly what you did. For questions you can answer yourself, just answer."
-						.. "\n\nLyric Studio: when the user asks you to fix or clean up a song's lyrics (or says the lines look wrong), use lyric_studio: status shows the open song's lines, clean_up fixes them, and save keeps the result (save after cleaning up unless the user wants to check first; they can press Undo Clean Up before saving). Lines that run two sung phrases together, split a phrase in the middle, or have misheard words need a clean up; Auto-Sync's lines (straight from Whisper) always do. For covers, find_covers lets the user pick one; you can't pick for them. publish uploads to the public GitHub repo for everyone, so only use it when the user asks to publish or upload; they confirm in Lyric Studio's Upload panel."
+						.. "\n\nLyric Studio: when the user asks you to fix or clean up a song's lyrics (or says the lines look wrong), use lyric_studio: status shows the open song's lines, clean_up fixes them, and the result saves itself (Lyric Studio autosaves; the user can press Undo Clean Up or Revert if they don't like it). Lines that run two sung phrases together, split a phrase in the middle, or have misheard words need a clean up; Auto-Sync's lines (straight from Whisper) always do. For covers, find_covers lets the user pick one; you can't pick for them. Songs that aren't on an album (from YouTube or Roblox, say) need source web. publish uploads to the public GitHub repo for everyone, so only use it when the user asks to publish or upload; they confirm in Lyric Studio's Upload panel."
 						else "The user has turned off your access to the desktop, so you can only answer.",
 					"",
 					if useWeb then "You can search the web for anything current or that you're unsure of; the card shows the sites you cite." else "You can't search the web.",
@@ -16970,8 +20475,13 @@ In "notes", say in one or two short sentences what you changed.]]
 				local screen = gui.AbsoluteSize
 				table.insert(out, "Time: " .. DateTime.now():FormatLocalTime("dddd, MMMM D, YYYY h:mm A", "en-us"))
 				table.insert(out, "Appearance: " .. appearance .. "; background: " .. (if session.mode == "scene" then "the 3D scene" else "the wallpaper"))
-				table.insert(out, "Wi-Fi: " .. (if network.wifiOn then "on, network \"" .. macGameName() .. "\"" else "off (Ethernet)")
-					.. "; ping: " .. (if network.ping then network.ping .. " ms" else "unknown"))
+				table.insert(out, "Network: " .. (if network.real then "the PC's own (from the PC helper): " else "pretend (the PC helper isn't running): ")
+					.. (if not network.connected then "not connected" elseif network.wifiOn then "Wi-Fi \"" .. macNetworkName(network) .. "\"" .. (if network.signal then ", " .. network.signal .. "% signal" else "") else "Ethernet")
+					.. "; ping to the game server: " .. (if network.ping then network.ping .. " ms" else "unknown"))
+				local battery = macHelper.battery()
+				table.insert(out, "Battery: " .. (if battery == nil then "unknown (the PC helper isn't running)" elseif battery == false then "none (the PC has no battery)"
+					else battery.percent .. "%" .. (if battery.charging then ", charging" elseif battery.plugged then ", plugged in" else ", on battery")
+						.. (if battery.minutes_left then string.format(", %d:%02d left", battery.minutes_left // 60, battery.minutes_left % 60) else "")))
 				table.insert(out, string.format("Screen: %d x %d pixels", screen.X, screen.Y))
 				local music = musicWindow()
 				local status = if music then music.control("status") else nil
@@ -17010,8 +20520,9 @@ In "notes", say in one or two short sentences what you changed.]]
 						error("There's no app called " .. app, 0)
 					end
 					local pane = if app == "settings" and type(input.settings_pane) == "string" then input.settings_pane else nil
-					openApp(app, if pane then {pane = pane} else nil)
-					local label = if pane then "System Settings > " .. pane else appNames[app]
+					local url = if app == "safari" and type(input.url) == "string" and input.url:match("%S") then input.url else nil
+					openApp(app, if pane then {pane = pane} elseif url then {url = url} else nil)
+					local label = if pane then "System Settings > " .. pane elseif url then "Safari on " .. url else appNames[app]
 					return "Opened " .. label, "Opened " .. label
 				elseif name == "window_action" then
 					local id = tonumber(input.window_id)
@@ -17258,7 +20769,9 @@ In "notes", say in one or two short sentences what you changed.]]
 						end
 						local started, problem
 						if action == "find_covers" then
-							started, problem = studio.findCovers(input.query, input.target == "category", input.category, done)
+							local listening = input.image == "listening"
+							started, problem = studio.findCovers(input.query, input.target == "category", input.category, done,
+								if input.source == "web" or (listening and input.source ~= "albums") then "web" else "albums", if listening then "listening" else "cover")
 						else
 							started, problem = studio.publish(done)
 						end
@@ -17641,6 +21154,8 @@ In "notes", say in one or two short sentences what you changed.]]
 		desktop.closeAllWindows()
 		stopListening()
 		stopNetwork()
+		stopHelper()
+		macHelper.stop()
 		pcall(function()
 			RunService:UnbindFromRenderStep("coolui_mac_glass")
 		end)
@@ -17703,6 +21218,7 @@ local function macSleep(session)
 	end
 	session.gui.Enabled = false
 	ScreenGui.Enabled = false
+	macTopBar.set(false)
 	sleepScene()
 	task.wait(0.25)
 	fadeBlack(1, 0.6)
@@ -17808,6 +21324,7 @@ local function runMacOS(assets, startup)
 	local desktop = nil
 	local boot = true
 	while true do
+		macTopBar.set(macSettings.hideTopBar == true)
 		showMacLockScreen(session, boot)
 		boot = false
 		macSounds.play(macSounds.login) -- logged in
@@ -17893,6 +21410,7 @@ local function runMacOS(assets, startup)
 		end
 	end
 	fadeMacMusic(0.5)
+	macTopBar.set(false)
 	return function()
 		desktop.destroy()
 		session.gui:Destroy()
@@ -17938,6 +21456,7 @@ local function runMacOSLoader()
 			-- First, so the startup chime is ready when the startup screen comes up
 			macSounds.get(macSounds.startup)
 			macSounds.get(macSounds.login)
+			pcall(macSounds.get, macSounds.notify)
 		end},
 		{"Music library", function()
 			-- New songs and categories from the music tree on GitHub
@@ -18552,6 +22071,7 @@ ScreenGui:Destroy()
 
 -- Bring the game's menus and Roblox's top bar back last, so they
 -- don't pop up over the goodbye screen
+macTopBar.set(false)
 for gui, originalState in pairs(storedGuiStates) do
 	if gui and gui.Parent then
 		gui.Enabled = originalState

@@ -1,0 +1,4 @@
+# Videos the YouTube helper downloads (when it's run from this folder)
+YouTube downloads/
+__pycache__/
+Browser profile/

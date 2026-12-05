@@ -262,10 +262,17 @@ of a song quietly disappear. lyricsync raises that limit (`--repeat-tolerance`, 
 3.0 against Whisper's stock 2.4). Songs with very repetitive outros can go higher still.
 
 Then anything the first pass left empty gets a **second pass on its own**: each silent
-stretch longer than `--rescue-min` (default 10s) is decoded separately with a far more
-sensitive voice detector, and the recovered words are merged back in. Rescued segments
-are vetted first, so instrumental breaks do not fill up with "thanks for watching".
-`--no-rescue` turns it off.
+stretch of `--rescue-min` or more (default 6s, as long as a GAP entry) is decoded
+separately with a far more sensitive voice detector, and the recovered words are merged
+back in. Rescued segments are vetted first, so instrumental breaks do not fill up with
+"thanks for watching" (in any language), or with one word stretched over a long run of
+music. A word that lands on top of one the first pass already has is dropped.
+
+A stretch on its own is easy to mistake for another language, and a wrong language is
+exactly when Whisper invents those lines. So unless the first pass was sure of the
+language, the second pass tries its three likeliest and keeps the one Whisper is most
+certain of. Whatever is still empty after that gets up to two more rounds, because
+Whisper often hears the start of a stretch and then stops. `--no-rescue` turns it off.
 
 Every run ends with a coverage line:
 
@@ -277,7 +284,7 @@ Every run ends with a coverage line:
 
 That last warning is the one to read. If those seconds really are instrumental, they
 become GAP entries and all is well. If they are sung, escalate: `--separate always`,
-then `--rescue-min 5`, then `--repeat-tolerance 5`, then `--no-vad`. Whatever is still
+then `--rescue-min 4`, then `--repeat-tolerance 5`, then `--no-vad`. Whatever is still
 wrong after that, fix in the `.lyrics.txt` and re-run with `--lyrics-file` - the words
 come from your file and the timing you already liked is kept.
 
@@ -303,7 +310,7 @@ come from your file and the timing you already liked is kept.
 | `--model M` | `large-v3` on GPU | whisper model |
 | `--language en` | auto-detect | skip detection, or force a language |
 | `--repeat-tolerance R` | 3.0 | how repetitive a segment may be before Whisper rejects it |
-| `--rescue-min S` | 10.0 | silent stretch length that earns a second pass |
+| `--rescue-min S` | 6.0 | silent stretch length that earns a second pass |
 | `--no-rescue` | off | skip the second pass entirely |
 | `--max-chars N` | 42 | how wide a line may get |
 | `--max-duration S` | 7.0 | how long a line may stay up |

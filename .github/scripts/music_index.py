@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MUSIC = "music/"
 INDEX = ROOT / "music-index.json"
-AUDIO = {".mp3", ".ogg", ".wav", ".flac"}
+AUDIO = {".mp3", ".ogg", ".wav", ".flac", ".sound"}  # (.sound: a Roblox sound id)
 
 
 def git(*args: str) -> str:

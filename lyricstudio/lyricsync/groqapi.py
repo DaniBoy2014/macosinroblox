@@ -73,7 +73,7 @@ def transcribe_groq(
     language: str | None = None,
     initial_prompt: str | None = None,
     total_duration: float | None = None,
-    rescue_min: float = 10.0,
+    rescue_min: float = 6.0,
 ) -> tuple[list[Word], dict[str, Any]]:
     """Return (words, meta) shaped exactly like transcribe.transcribe()."""
     key = find_key()

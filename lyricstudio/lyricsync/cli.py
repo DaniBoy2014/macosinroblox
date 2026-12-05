@@ -85,8 +85,8 @@ def build_parser() -> argparse.ArgumentParser:
     engine.add_argument("--no-vad", action="store_true", help="disable voice-activity filtering")
     engine.add_argument("--no-rescue", action="store_true",
                         help="skip the second pass over stretches the first pass left empty")
-    engine.add_argument("--rescue-min", type=float, default=10.0, metavar="S",
-                        help="how long a silent stretch must be to get a second pass (default 10s)")
+    engine.add_argument("--rescue-min", type=float, default=6.0, metavar="S",
+                        help="how long a silent stretch must be to get a second pass (default 6s)")
     engine.add_argument("--repeat-tolerance", type=float, default=3.0, metavar="R",
                         help="how repetitive a segment may be before Whisper rejects it "
                              "(default 3.0; raise for songs with heavily repeated choruses)")
@@ -758,7 +758,7 @@ def _cached_words(source: Path, original: Path, backend: Backend, args, duration
             args.language or "auto",
             f"b{args.beam_size}",
             "novad" if args.no_vad else "vad",
-            "norescue" if args.no_rescue else f"r{args.rescue_min:g}",
+            "norescue" if args.no_rescue else f"r2-{args.rescue_min:g}",  # r2: the language-trying second pass
             f"c{args.repeat_tolerance:g}",
         ]
     )
@@ -814,7 +814,7 @@ def _report_coverage(meta: dict, duration: float, log) -> None:
     extra = f" (+{len(spans) - 4} more)" if len(spans) > 4 else ""
     log(f"  ! still nothing at {shown}{extra}")
     log("    instrumental? fine - they become GAP entries. If those parts are sung, try")
-    log("    --separate always, then --rescue-min 5, then --no-vad")
+    log("    --separate always, then --rescue-min 4, then --no-vad")
 
 
 def _clock(seconds: float) -> str:

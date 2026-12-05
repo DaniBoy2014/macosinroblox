@@ -14,7 +14,8 @@ from lyricsync.audioutil import parse_sound_id
 from lyricsync import luafmt, songs
 from lyricsync.lines import LineOptions, group_words
 from lyricsync.roblox import build_document, dumps
-from lyricsync.transcribe import Word, _covered_seconds, _dedupe, _plausible, uncovered_spans
+from lyricsync.transcribe import (Word, _covered_seconds, _dedupe, _heard_before, _overlaps, _pieces,
+                                  _plausible, _rescue_languages, uncovered_spans)
 
 
 def words(spec):
@@ -241,10 +242,12 @@ def test_dedupe_drops_a_word_heard_by_both_passes():
 
 
 class FakeSegment:
-    def __init__(self, text, no_speech_prob=0.1, avg_logprob=-0.3):
+    def __init__(self, text, no_speech_prob=0.1, avg_logprob=-0.3, start=None, end=None, words=None):
         self.text = text
         self.no_speech_prob = no_speech_prob
         self.avg_logprob = avg_logprob
+        if start is not None:
+            self.start, self.end, self.words = start, end, words
 
 
 def test_rescue_rejects_whisper_filler():
@@ -254,6 +257,54 @@ def test_rescue_rejects_whisper_filler():
     assert not _plausible(FakeSegment("real words", no_speech_prob=0.95))
     assert not _plausible(FakeSegment("real words", avg_logprob=-2.0))
     assert _plausible(FakeSegment("shell meat lettuce cheese"))
+
+
+def test_rescue_keeps_a_voice_under_music():
+    # Dr Coconut's missing middle: every word right, but Whisper rates "no voice" at 0.76
+    assert _plausible(FakeSegment("Merry Christmas is for you! Doctor Coconut!", no_speech_prob=0.76, avg_logprob=-0.15))
+
+
+def test_rescue_rejects_filler_in_other_languages():
+    # what a wrongly guessed language gets you over an instrumental stretch
+    assert not _plausible(FakeSegment("Să vă mulțumim pentru vizionare!"))
+    assert not _plausible(FakeSegment("¡Suscríbete al canal!"))
+    assert not _plausible(FakeSegment("Subtítulos realizados por la comunidad de Amara.org"))
+
+
+def test_rescue_rejects_a_lone_word_over_a_long_stretch():
+    assert not _plausible(FakeSegment("yeah", start=0.0, end=22.3, words=[object()]))
+    assert _plausible(FakeSegment("oh oh oh oh", start=0.0, end=9.1, words=[object()] * 4))
+
+
+class FakeInfo:
+    def __init__(self, language, probability, ranked):
+        self.language, self.language_probability, self.all_language_probs = language, probability, ranked
+
+
+def test_rescue_tries_the_likeliest_languages_when_unsure():
+    unsure = FakeInfo("ro", 0.31, [("en", 0.17), ("ro", 0.31), ("es", 0.13), ("la", 0.06)])
+    assert _rescue_languages(None, unsure) == ["ro", "en", "es"]
+    assert _rescue_languages(None, FakeInfo("en", 0.97, [("en", 0.97)])) == ["en"]
+    assert _rescue_languages("de", unsure) == ["de"]
+
+
+def test_rescue_drops_a_word_on_top_of_one_already_heard():
+    heard = words([(8.27, 8.9, "Dr."), (9.0, 9.6, "Coconut,")])
+    assert _overlaps(Word(8.1, 8.6, "Doctor"), heard)
+    assert not _overlaps(Word(11.8, 12.3, "Doctor"), heard)
+
+
+def test_rescue_pieces_and_repeats():
+    assert _pieces([(0.0, 60.0), (70.0, 80.0)]) == [(0.0, 20.0), (20.0, 40.0), (40.0, 60.0), (70.0, 80.0)]
+    # Dr Coconut: 11.7-26.1 gave 9 words, then 17.3-26.1 was still empty - that one is new
+    assert not _heard_before((17.3, 26.1), [(11.7, 26.1, 9)])
+    # but hearing nearly the same stretch again would sound the same
+    assert _heard_before((12.2, 26.1), [(11.7, 26.1, 9)])
+    # Carl Dance: a long hole's pieces shift between rounds; one that found nothing stays done
+    assert _heard_before((26.0, 46.0), [(25.0, 44.0, 0)])
+    assert _heard_before((113.0, 131.0), [(104.0, 127.0, 0), (127.0, 150.0, 0)])
+    # the empty end of a piece that did find words is worth another listen
+    assert not _heard_before((94.0, 113.0), [(82.0, 104.0, 9), (104.0, 127.0, 0)])
 
 
 def simple_doc(sound_id=1, **kw):

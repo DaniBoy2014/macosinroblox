@@ -32,17 +32,40 @@ screen with Liquid Glass, then a desktop:
   bottom row. Claude can search the web and use the desktop: open apps,
   arrange windows, read, write and open files in the workspace, play music and
   change settings (Sleep, Restart and Shut Down still ask you first)
-- Wi-Fi and battery menus in Liquid Glass: the "network" is the game you're
-  in, its signal bars follow your ping, and the battery shows as unknown
-  (Roblox can't read it)
+- Wi-Fi and battery menus in Liquid Glass. With the PC helper running (see
+  below) they show your PC's real battery (level, charging, time left; none
+  on a desktop PC, like a desktop Mac) and network (the Wi-Fi network's name
+  and signal, or Ethernet). Without it the "network" is the game you're in,
+  its signal bars follow your ping, and the battery shows as unknown (Roblox
+  can't read it)
 - a Liquid Glass Dock; over the live 3D scene the glass is redrawn as the
   camera moves
 - windows you can drag, stretch by their edges and corners, zoom, minimize to
   the Dock and close; their red, yellow and green buttons stretch like jelly
   when you pull on them
 - Finder (browses the executor's workspace folder), Notes, Chat, Terminal
-  (shell commands plus Luau), Music, YouTube, Timer, System Settings and
-  Preview
+  (shell commands plus Luau), Music, YouTube, Safari, Timer, System Settings
+  and Preview
+- a desktop with icons: it shows the `Desktop` folder in the workspace, down
+  the right side of the screen. Right-click the desktop for **New Folder** and
+  **New Text File** (named in place, like on a Mac), or an icon for Open,
+  Rename, Duplicate, Copy Path and Move to Trash. Double-click opens (text
+  files in Notes, pictures in Preview, songs in Music); drag icons around (where
+  you put each one is remembered), onto a folder to put them inside, or onto
+  the Trash. Finder does the same with right-clicks and its New Folder button,
+  and the File menu has them all
+- a real Trash: Move to Trash puts things in `coolui_assets/Trash` and
+  remembers where they came from. In Finder's Trash, right-click for **Put
+  Back** or **Delete Immediately**, or press Empty (also File > Empty Trash)
+- Safari: a real web browser. The PC helper runs Microsoft Edge or Google
+  Chrome hidden on your PC and the window shows its page: click, scroll and
+  type on it like a browser, with back, forward, reload and an address bar
+  that takes a link or a search (DuckDuckGo). Ask can open a page in it
+- System Settings > Roblox > **Hide Roblox's buttons** hides Roblox's menu,
+  chat and voice buttons in the top-left corner while macOS is up, so the menu
+  bar starts at the edge. Only the buttons go: Esc still opens Roblox's menu
+  (Leave, Respawn) even if macOS stops responding, and the buttons come back
+  when you turn it off, while macOS sleeps and when it shuts down
 - Chat: the game's own chat in a window (Roblox's chat window stays hidden):
   the server channel, Roblox's Global chat (everyone playing the game, in any
   server) when Roblox has it on, team chat when the game has teams, and
@@ -78,10 +101,11 @@ screen with Liquid Glass, then a desktop:
     background made from the cover whose glow and grain follow the music
 - Timer: a countdown with a ring that empties as it runs (it chimes and shows
   a banner when it's done) and a stopwatch with laps. Ask can start timers
-- YouTube: search, Home, Shorts and Live tabs, and real playback of videos
-  (seek, pause), Shorts (upright, with next and previous) and live streams,
-  with sound. Paste a YouTube link to play it. Needs the YouTube helper
-  running on your PC (see below)
+- YouTube: search, Home, Shorts, Live and Downloads tabs, and real playback
+  of videos (seek, pause, up to 1024×576), Shorts (upright, with next and
+  previous) and live streams, with sound. Download saves a video on your PC
+  and plays it from there. Paste a YouTube link to play it. Needs the PC
+  helper running on your PC (see below)
 - a background switch between the Tahoe wallpaper and the 3D scene
 - anti-AFK while it's open, so Roblox's 20-minute idle kick doesn't end it
 
@@ -101,16 +125,19 @@ assets/fonts/Inter-Bold.ttf       outlines for the Liquid Glass clock
 assets/fonts/OFL.txt              Inter's license (must stay next to the font)
 assets/sounds/startup_chime.wav   the startup chime (startup screen)
 assets/sounds/volume_mount.wav    the log-in sound
+assets/sounds/boop.mp3            the notification sound (every banner)
 music/                            the music library everyone gets (see below)
   lofi/info.json, fun/info.json, dance/info.json
 lyricstudio/                      Lyric Studio: syncs lyrics and adds songs to your Music (runs on your PC)
-youtube_helper.py                 the YouTube helper (runs on your PC)
+macos_helper.py                   the PC helper: YouTube, Safari, battery and Wi-Fi (runs on your PC)
+youtube_helper.py                 the old name: it just starts macos_helper.py
 ```
 
 The script downloads each asset once and caches it in the executor's
 workspace (`coolui_music/` and `coolui_assets/`), so later runs don't download
 again. Notes saves to `coolui_assets/Notes.txt`, and any mp3, ogg or wav you
-put in `coolui_music/` (or a category folder in it) shows up in Music. Settings (appearance, the startup screen,
+put in `coolui_music/` (or a category folder in it) shows up in Music, as does
+a `<name>.sound` file holding a Roblox sound id (`rbxassetid://1837849285`). Settings (appearance, the startup screen,
 windows to reopen) are kept in `coolui_assets/settings.json`. If a file is
 missing from this repo, the script falls back to its old download source.
 
@@ -229,6 +256,15 @@ A song's cover is any of these (the first one found):
 2. A PNG or JPEG named like the song: `rainy day.png` next to `rainy day.mp3`.
 3. Otherwise the category's cover.
 
+A song (or a category, for its songs) can also have a **listening image**:
+`"listening": "rainy day street.jpg"` in its `info.json` entry. It fills the
+lyrics screen behind the lyrics while the song plays, darkened so they stay
+readable. It shows in all three Music styles: macOS, Masters lyrics and the
+Masters player's Now Playing. In the two Masters styles it gets Masters'
+effect on top: it brightens and dims with the music, under the moving grain. Any shape works; wide pictures fit best. To turn them
+off, untick **Listening Images** in Music's style menu (top right) or turn off
+Settings › Extras › **Listening images** in Masters; both are the same switch.
+
 Square pictures look best (others are cropped to a square), and about 500 to
 1000 pixels is plenty. Lyric Studio's Add to macOS can set a song's cover
 too. Remember the commas in `info.json` between entries:
@@ -313,27 +349,56 @@ Python:
 
 - The sidebar lists every song in Music. **Open File…** brings a song in from
   your PC with Real's file picker and puts it in the category you type.
+  **Sound ID…** adds a Roblox sound instead: paste its id or link, and its name
+  and creator fill in the title and artist. It's kept as `<title>.sound` (a
+  text file holding the id) in the category, Music plays it from Roblox, and
+  Auto-Sync downloads its audio from Roblox (into `coolui_assets/sound_cache`)
+  to listen to it like any song.
 - **Auto-Sync** writes and times the lyrics. Whisper can't run inside Roblox,
   so it sends the song to Groq's Whisper, which is free: make a key at
   console.groq.com and paste it in when asked. It's kept in
-  `coolui_assets/groq_api_key.txt` and only sent to Groq.
+  `coolui_assets/groq_api_key.txt` and only sent to Groq. Whisper sometimes
+  skips a whole sung part (a voice under loud music), so every stretch of 6 s
+  or more where it heard nothing is cut out of the MP3 and sent again on its
+  own, and the words it hears there are added (whatever is still empty gets
+  another listen, since Whisper often stops partway). That's usually what
+  fills a "♪ instrumental" line that's really singing. Stretches of music it
+  only guesses at ("Music", one "yeah" over 20 seconds) are left out.
 - **✨ Clean Up** asks Claude Sonnet 5.5 to fix the line breaks and words, with
-  your own note if you add one. It uses your Claude key from System Settings >
-  Ask and is billed to your Anthropic account (a few cents a song). **Undo
-  Clean Up** puts it back.
+  your own note if you add one. It also marks the instrumental parts (a solo,
+  the music between a verse and the chorus), where Music shows ••• instead of
+  holding the last line on screen. An intro of 3 s or more before the first
+  line always gets •••, after Auto-Sync too. It uses your Claude key from System
+  Settings > Ask and is billed to your Anthropic account (a few cents a song).
+  **Undo Clean Up** puts it back.
 - Play the song and edit as it goes: click a time to jump there, type over a
   line, and use **Start Here**, **− 0.1 s** and **+ 0.1 s** to move the chosen
   line's start. **+ Line** adds one where the song is.
-- **Save** writes `<song>.lyrics.json` next to the song, and Music shows it.
+- Lyrics **save themselves** to `<song>.lyrics.json` next to the song a moment
+  after each change, and before another song opens or the window closes, so
+  Music shows them and nothing is lost (**Save** does it right away). Since
+  Auto-Sync and Clean Up replace every line, the lyrics file as it was before
+  the first change is copied to `coolui_assets/lyric_backups`, and **Revert**
+  puts back the lyrics from when you opened the song.
 - **Cover** (or click the cover) picks the song's picture. If it isn't square,
   drag it to choose the part that shows (or press Center). Save crops that
   square into `<song> cover-<id>.png` (512 × 512) next to the song and names it
   in the category's `info.json`. Each save is a new file because Roblox keeps
   showing a file's old picture, and the cover it replaces is deleted (only ones
-  Lyric Studio made).
+  Lyric Studio made). Roblox can only crop pictures up to 1024 pixels a side:
+  with the PC helper running, bigger ones (and WebP or GIF pictures) are shrunk
+  for it first; without it, such a picture is saved as it is and shows from
+  the middle.
+- The **Listening Image** tab at the top of Cover picks the song's listening
+  image the same way (any shape, saved as it is as `<song>
+  listening-<id>.jpg`), and **Find Pictures…** searches the web for one.
 - **Find Covers…** (in Cover) looks up album covers on iTunes and Deezer (no
   key needed) for the song's title and artist, or whatever you type, and shows
-  them to choose from. The one you pick goes into the square like any picture.
+  them to choose from. The button next to the search box switches between
+  **Albums** and **Web**: Web searches pictures on the whole web (Bing's image
+  search), for songs that aren't on an album, like ones from YouTube or Roblox.
+  The one you pick goes into the square like any picture. Ask can look either
+  way ("find a cover for this on the web"); you still choose.
 - Click a **category's name** in the sidebar to give the category a cover the
   same way. It's saved as `cover-<id>.png` in the category's folder and named
   in its `info.json`; songs without a cover of their own show it.
@@ -352,23 +417,64 @@ to the repo (a fine-grained token with Contents: Read and write), kept in
 nobody else can change the repo, whatever they edit in their copy of the
 script.
 
-## The YouTube helper
+## The PC helper
 
-Roblox can't play video on its own (it won't load a video file a script
-saves), and YouTube won't give a game its streams. So the YouTube app gets
-its pictures and sound from a small program on your PC, `youtube_helper.py`,
-which uses yt-dlp to find and download videos and ffmpeg to decode them.
-Only your own PC can reach it (it listens on `127.0.0.1:8765`).
+Roblox can't see the PC it runs on, play video (it won't load a video file a
+script saves) or show web pages. A small program on your PC,
+`macos_helper.py`, does those parts. Only your own PC can reach it (it
+listens on `127.0.0.1:8765`). It used to be the YouTube helper
+(`youtube_helper.py` still works: it starts `macos_helper.py`).
 
 1. Install Python 3.9 or newer, and ffmpeg (it has to be on your PATH).
-2. `pip install -U yt-dlp`
-3. Download `youtube_helper.py` from this repo and run
-   `python youtube_helper.py`. Leave it open while you watch.
+2. `pip install -U yt-dlp pillow` (Pillow makes Safari faster; without it
+   pages are decoded with ffmpeg)
+3. Download `macos_helper.py` from this repo and run
+   `python macos_helper.py`. Leave it open while you use macOS.
 
-Videos show at 480×270 (Shorts at 270×480) and 24 frames a second. A video
-takes a few seconds to start; a live stream plays about 7 seconds behind
-live. Thumbnails are saved in `coolui_youtube/` in the executor's workspace.
-If YouTube changes something and videos stop playing, update yt-dlp
+What it does:
+
+- **Battery and Wi-Fi**: the menu bar, the lock screen, the Wi-Fi and
+  Battery menus and System Settings show your PC's real battery and network.
+  It reads them every few seconds (Windows: the battery from Windows itself
+  and the network from `netsh`; macOS and Linux work too). On Ethernet the
+  menu bar shows the Ethernet icon. The Wi-Fi switch hides while it's on,
+  since it can't turn your PC's Wi-Fi off. A banner says when macOS connects
+  to the helper (with your network and battery) and when it loses it.
+- **Pictures**: Lyric Studio sends it pictures that are too big for Roblox to
+  crop (over 1024 pixels a side), or WebPs and GIFs, to shrink into a JPEG or
+  PNG.
+- **Safari**: it starts Microsoft Edge (or Google Chrome) hidden, with its own
+  profile in a `Browser profile` folder next to the helper (your own browser,
+  logins and history aren't touched), and sends the page to the game as
+  pictures, only when something on it changes. Clicks, scrolling and typing go
+  back to it. Pages that would open a new tab open in the same one, and pages
+  are muted. Closing Safari closes the hidden browser (so does 3 minutes with
+  nothing asking for it).
+- **YouTube**, below.
+
+### YouTube
+
+The button left of Mute picks the picture size: **Auto** (the size the
+picture is shown at: 576p in a big window or full screen, less in a small
+one), or 576p (1024×576, about the biggest picture Roblox can paint), 432p,
+360p or 270p. Shorts get the same, upright. Up to 30 frames a second, or the
+video's own rate if that's lower. A video takes a few seconds to start; a
+live stream plays about 7 seconds behind live. Thumbnails are saved in
+`coolui_youtube/` in the executor's workspace.
+
+**Download** saves the video (up to 1080p) as an `.mp4` in a `YouTube
+downloads` folder next to `macos_helper.py`. If it's still playing when the
+download finishes, it carries on from the file; from then on it plays from
+the file, at its full quality, with instant seeking and no waiting on the
+internet. The **Downloads** tab lists them.
+
+When YouTube turns yt-dlp away ("Sign in to confirm you're not a bot"), the
+helper tries YouTube's other apps (tv, mweb, Safari, embedded), then public
+[Invidious](https://docs.invidious.io/api/) servers (it looks up which have
+their API on), then public Piped servers. These fetch the video for it, so
+watching and downloading keep working; only the video's id is sent to them.
+They can't get videos that need a sign-in for everyone (age-restricted or
+members-only ones). If videos stop playing altogether, update yt-dlp
 (`pip install -U yt-dlp`).
 
 ## Using a different repo name
