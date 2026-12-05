@@ -4188,6 +4188,7 @@ local MAC_APPS = {
 	{id = "youtube", name = "YouTube", icon = MAC_DESKTOP_ICONS.play, top = Color3.fromRGB(255, 78, 78), bottom = Color3.fromRGB(214, 0, 24)},
 	{id = "safari", name = "Safari", icon = MAC_DESKTOP_ICONS.compass, top = Color3.fromRGB(90, 200, 255), bottom = Color3.fromRGB(0, 112, 230)},
 	{id = "timer", name = "Timer", icon = MAC_DESKTOP_ICONS.timer, top = Color3.fromRGB(255, 184, 72), bottom = Color3.fromRGB(255, 122, 0)},
+	{id = "weather", name = "Weather", icon = "rbxassetid://10709806631", top = Color3.fromRGB(96, 186, 255), bottom = Color3.fromRGB(30, 112, 232)}, -- (Lucide "cloud-sun")
 	{id = "terminal", name = "Terminal", icon = MAC_DESKTOP_ICONS.terminal, top = Color3.fromRGB(76, 76, 82), bottom = Color3.fromRGB(26, 26, 30)},
 	{id = "settings", name = "System Settings", icon = MAC_DESKTOP_ICONS.settings, top = Color3.fromRGB(178, 180, 188), bottom = Color3.fromRGB(110, 112, 122)},
 }
@@ -7846,6 +7847,10 @@ local function createMacDesktop(session)
 	local desktopFiles = {}
 	-- The desktop's widgets (see Widgets): their live glass, redrawn with the Dock's
 	local desktopWidgets = {glasses = {}}
+	-- Mission Control (see there): open, toggle(on?), close(win?)
+	local missionControl = {open = false}
+	-- Weather's forecasts and places (see Weather), for the app and Ask
+	local macWeather = {}
 	-- Hides or shows Roblox's own buttons in the top-left corner (System
 	-- Settings > Roblox, and Ask): saved, then the menu bar and the widgets
 	-- move to suit
@@ -8623,6 +8628,10 @@ local function createMacDesktop(session)
 
 	function openApp(appId, args)
 		args = args or {}
+		-- (Mission Control puts every window back first)
+		if missionControl.open then
+			missionControl.close()
+		end
 		if appId == "trash" then
 			openApp("finder", {path = MAC_TRASH_PATH, newWindow = true})
 			return
@@ -18558,6 +18567,1059 @@ In "notes", say in one or two short sentences what you changed.]]
 		end
 	end
 
+	-- ---------- Mission Control ----------
+	-- Every open window at once: they shrink and spread out over the dimmed
+	-- desktop, each with its app's icon and name under it (its title when
+	-- you point at it). Minimized windows come too, after the others, shaded.
+	-- Click one to bring it to the front (a minimized one comes back from the
+	-- Dock); click anywhere else or press Esc to go back. F3 or Ctrl+Up opens
+	-- and closes it, and so do Spotlight ("Mission Control") and Ask.
+	do
+		local AREA_GAP, LABEL_HEIGHT = 28, 34
+		-- (always zoomed out at least this much, like macOS, even with room to spare)
+		local MAX_SCALE = 0.8
+		local dim = macNew("Frame", {
+			Name = "MissionControl", BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1, BorderSizePixel = 0,
+			Size = UDim2.fromScale(1, 1), ZIndex = 2, Visible = false, Parent = root,
+		})
+		local dimButton = macButton(dim, {Size = UDim2.fromScale(1, 1), ZIndex = 1})
+		local labels = macNew("Frame", {Name = "MissionLabels", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 4, Visible = false, Parent = root})
+		local shown = {} -- win -> {position, scale (UIScale), catcher, label, minimized}
+		local order = {} -- the windows shown, in layout order
+
+		-- Where each window goes: a grid with as big a scale as fits, each row
+		-- centered, between the menu bar and the Dock (room for labels under)
+		local function layout(list)
+			local left, top = 48, D.menuHeight + 36
+			local width, height = screenW - 96, dockTop() - 30 - top
+			local best = nil
+			for columns = 1, #list do
+				local rows = math.ceil(#list / columns)
+				local cellW = (width - (columns - 1) * AREA_GAP) / columns
+				local cellH = (height - (rows - 1) * AREA_GAP) / rows - LABEL_HEIGHT
+				local smallest = math.huge
+				for _, win in ipairs(list) do
+					local size = win.frame.Size
+					smallest = math.min(smallest, cellW / size.X.Offset, cellH / size.Y.Offset, MAX_SCALE)
+				end
+				if cellW > 40 and cellH > 30 and (not best or smallest > best.scale) then
+					best = {columns = columns, rows = rows, cellW = cellW, cellH = cellH, scale = smallest}
+				end
+			end
+			local rects = {}
+			if not best then
+				return rects
+			end
+			local totalH = best.rows * (best.cellH + LABEL_HEIGHT) + (best.rows - 1) * AREA_GAP
+			for i, win in ipairs(list) do
+				local row, col = (i - 1) // best.columns, (i - 1) % best.columns
+				local inRow = math.min(best.columns, #list - row * best.columns)
+				local rowWidth = inRow * best.cellW + (inRow - 1) * AREA_GAP
+				local x0 = left + (width - rowWidth) / 2 + col * (best.cellW + AREA_GAP)
+				local y0 = top + (height - totalH) / 2 + row * (best.cellH + LABEL_HEIGHT + AREA_GAP)
+				local size = win.frame.Size
+				local scale = math.min(MAX_SCALE, best.cellW / size.X.Offset, best.cellH / size.Y.Offset)
+				local w, h = size.X.Offset * scale, size.Y.Offset * scale
+				rects[win] = {x = x0 + (best.cellW - w) / 2, y = y0 + (best.cellH - h) / 2, w = w, h = h, scale = scale}
+			end
+			return rects
+		end
+
+		local function appOf(id)
+			for _, app in ipairs(MAC_APPS) do
+				if app.id == id then
+					return app
+				end
+			end
+			return nil
+		end
+
+		-- Back to the desktop; `chosen` (a window) comes to the front
+		function missionControl.close(chosen)
+			if not missionControl.open then
+				return
+			end
+			missionControl.open = false
+			local instant = not root.Visible
+			for win, entry in pairs(shown) do
+				entry.catcher:Destroy()
+				if not win.closed and win.frame.Parent then
+					if instant or (entry.minimized and win.minimized) or win == chosen and entry.minimized then
+						win.frame.Position = entry.position
+						entry.scale:Destroy()
+						if win.minimized then
+							win.frame.Visible = false
+						end
+					else
+						tween(win.frame, 0.3, {Position = entry.position})
+						tween(entry.scale, 0.3, {Scale = 1})
+						task.delay(0.31, function()
+							entry.scale:Destroy()
+						end)
+					end
+				end
+			end
+			table.clear(shown)
+			table.clear(order)
+			labels:ClearAllChildren()
+			labels.Visible = false
+			if instant then
+				dim.Visible = false
+				windowLayer.ZIndex = 2
+			else
+				tween(dim, 0.3, {BackgroundTransparency = 1})
+				task.delay(0.3, function()
+					if not missionControl.open then
+						dim.Visible = false
+						windowLayer.ZIndex = 2
+					end
+				end)
+			end
+			if chosen and not chosen.closed then
+				if chosen.minimized then
+					chosen.restore()
+				else
+					focusWindow(chosen)
+				end
+			end
+		end
+
+		function missionControl.show()
+			if missionControl.open or not root.Visible then
+				return
+			end
+			closeMenu()
+			-- (a window that's still opening, closing or minimizing waits its turn)
+			local normal, minimized = {}, {}
+			for _, win in ipairs(windows) do
+				if not win.closed and win.frame.Parent == windowLayer then
+					table.insert(if win.minimized then minimized else normal, win)
+				end
+			end
+			-- Roughly where they are on screen: top rows first, left to right
+			local function key(win)
+				local p, size = win.frame.Position, win.frame.Size
+				return math.floor((p.Y.Offset + size.Y.Offset / 2) / (D.height / 3)), p.X.Offset + size.X.Offset / 2
+			end
+			table.sort(normal, function(a, b)
+				local ar, ax = key(a)
+				local br, bx = key(b)
+				return if ar ~= br then ar < br else ax < bx
+			end)
+			for _, win in ipairs(normal) do
+				table.insert(order, win)
+			end
+			for _, win in ipairs(minimized) do
+				table.insert(order, win)
+			end
+			missionControl.open = true
+			windowLayer.ZIndex = 3
+			dim.Visible = true
+			tween(dim, 0.3, {BackgroundTransparency = 0.45})
+			labels.Visible = true
+			if #order == 0 then
+				macLabel(labels, "No windows are open", 17, Enum.FontWeight.Medium, Color3.new(1, 1, 1), {
+					AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.45), Size = UDim2.fromOffset(400, 30),
+					TextXAlignment = Enum.TextXAlignment.Center, TextTransparency = 0.2,
+				})
+				return
+			end
+			local rects = layout(order)
+			for _, win in ipairs(order) do
+				local rect = rects[win]
+				if rect then
+					local frame = win.frame
+					local entry = {position = frame.Position, minimized = win.minimized}
+					entry.scale = macNew("UIScale", {Name = "MissionScale", Scale = 1, Parent = frame})
+					if win.minimized then
+						-- (it grows out of the Dock, like it went in)
+						frame.Visible = true
+						frame.Position = UDim2.fromOffset(rect.x, rect.y)
+						entry.scale.Scale = rect.scale * 0.6
+					end
+					tween(frame, 0.35, {Position = UDim2.fromOffset(rect.x, rect.y)})
+					tween(entry.scale, 0.35, {Scale = rect.scale})
+					-- Over the whole window: picks it (and keeps clicks off what's in it)
+					local catcher = macButton(frame, {
+						Name = "MissionCatcher", Size = UDim2.fromScale(1, 1), ZIndex = 1000,
+						BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = if win.minimized then 0.55 else 1,
+					})
+					macCorner(catcher, D.windowRadius)
+					local outline = macStroke(catcher, C.accent, 1, 3 / rect.scale)
+					entry.catcher = catcher
+					-- Its app's icon and name underneath (the window's title on hover)
+					local app = appOf(win.app)
+					local name = (app and app.name) or MAC_APP_NAMES[win.app] or win.app
+					local tag = macNew("Frame", {
+						BackgroundColor3 = Color3.fromRGB(24, 24, 28), BackgroundTransparency = 0.25, BorderSizePixel = 0,
+						AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromOffset(rect.x + rect.w / 2, rect.y + rect.h + 8),
+						Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, Parent = labels,
+					})
+					macCorner(tag, 12)
+					macNew("UIPadding", {PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 10), Parent = tag})
+					macNew("UIListLayout", {
+						FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center,
+						SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6), Parent = tag,
+					})
+					if app then
+						local tile = macAppTile(tag, app, 18)
+						tile.LayoutOrder = 1
+					end
+					local text = macLabel(tag, name .. (if win.minimized then " (minimized)" else ""), 12, Enum.FontWeight.Medium, Color3.new(1, 1, 1), {
+						Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2,
+					})
+					local plain = text.Text
+					catcher.MouseEnter:Connect(function()
+						outline.Transparency = 0
+						if win.title and win.title ~= "" and win.title ~= name then
+							text.Text = win.title
+						end
+					end)
+					catcher.MouseLeave:Connect(function()
+						outline.Transparency = 1
+						text.Text = plain
+					end)
+					catcher.MouseButton1Click:Connect(function()
+						missionControl.close(win)
+					end)
+					shown[win] = entry
+				end
+			end
+		end
+
+		function missionControl.toggle(on)
+			if on == nil then
+				on = not missionControl.open
+			end
+			if on then
+				missionControl.show()
+			else
+				missionControl.close()
+			end
+		end
+		-- Where each window is now, for the dev hooks: {win, x, y, scale}
+		function missionControl.placed()
+			local out = {}
+			for _, win in ipairs(order) do
+				local entry = shown[win]
+				if entry then
+					table.insert(out, {win = win, x = win.frame.Position.X.Offset, y = win.frame.Position.Y.Offset, scale = entry.scale.Scale, catcher = entry.catcher})
+				end
+			end
+			return out
+		end
+
+		dimButton.MouseButton1Click:Connect(function()
+			missionControl.close()
+		end)
+		-- F3 (Mission Control's key on a Mac) or Ctrl+Up opens and closes it; Esc closes it
+		connect(UserInputService.InputBegan, function(input, processed)
+			if processed or not root.Visible then
+				return
+			end
+			local ctrl = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)
+			if input.KeyCode == Enum.KeyCode.F3 or (input.KeyCode == Enum.KeyCode.Up and ctrl) then
+				missionControl.toggle()
+			elseif input.KeyCode == Enum.KeyCode.Escape and missionControl.open then
+				missionControl.close()
+			end
+		end)
+		-- (locking, sleeping or a new window puts everything back first)
+		connect(root:GetPropertyChangedSignal("Visible"), function()
+			if not root.Visible then
+				missionControl.close()
+			end
+		end)
+	end
+
+	-- ---------- Weather ----------
+	-- Forecasts from Open-Meteo (free, no key; its data is CC BY 4.0, so the
+	-- app credits it), places from its search, and My Location from your
+	-- internet address (ipwho.is, or ipapi.co if that's down), only once you
+	-- allow it in Weather's location prompt (macSettings.weatherLocation).
+	-- Places you add: macSettings.weatherPlaces; °C or °F: weatherUnit.
+	do
+		local HttpService = game:GetService("HttpService")
+		local ICONS = {
+			sun = "rbxassetid://10734974297", moon = "rbxassetid://10734897102", cloudSun = "rbxassetid://10709806631",
+			cloudMoon = "rbxassetid://10709805942", cloudy = "rbxassetid://10709806859", fog = "rbxassetid://10709805477",
+			drizzle = "rbxassetid://10709805371", rain = "rbxassetid://10709806277", snow = "rbxassetid://10709806374",
+			storm = "rbxassetid://10709805727", showers = "rbxassetid://10709806475", showersNight = "rbxassetid://10709805838",
+			snowflake = "rbxassetid://10734964600",
+		}
+		macWeather.icons = ICONS
+		-- WMO weather codes (what Open-Meteo reports): name, day icon, night icon, kind
+		local CODES = {
+			[0] = {"Clear", "sun", "moon", "clear"}, [1] = {"Mostly Clear", "cloudSun", "cloudMoon", "clear"},
+			[2] = {"Partly Cloudy", "cloudSun", "cloudMoon", "cloudy"}, [3] = {"Cloudy", "cloudy", "cloudy", "cloudy"},
+			[45] = {"Fog", "fog", "fog", "fog"}, [48] = {"Freezing Fog", "fog", "fog", "fog"},
+			[51] = {"Light Drizzle", "drizzle", "drizzle", "rain"}, [53] = {"Drizzle", "drizzle", "drizzle", "rain"},
+			[55] = {"Heavy Drizzle", "drizzle", "drizzle", "rain"}, [56] = {"Freezing Drizzle", "drizzle", "drizzle", "rain"},
+			[57] = {"Freezing Drizzle", "drizzle", "drizzle", "rain"}, [61] = {"Light Rain", "rain", "rain", "rain"},
+			[63] = {"Rain", "rain", "rain", "rain"}, [65] = {"Heavy Rain", "rain", "rain", "rain"},
+			[66] = {"Freezing Rain", "rain", "rain", "rain"}, [67] = {"Freezing Rain", "rain", "rain", "rain"},
+			[71] = {"Light Snow", "snow", "snow", "snow"}, [73] = {"Snow", "snow", "snow", "snow"},
+			[75] = {"Heavy Snow", "snow", "snow", "snow"}, [77] = {"Snow Grains", "snowflake", "snowflake", "snow"},
+			[80] = {"Rain Showers", "showers", "showersNight", "rain"}, [81] = {"Rain Showers", "showers", "showersNight", "rain"},
+			[82] = {"Heavy Showers", "rain", "rain", "rain"}, [85] = {"Snow Showers", "snow", "snow", "snow"},
+			[86] = {"Heavy Snow Showers", "snow", "snow", "snow"}, [95] = {"Thunderstorm", "storm", "storm", "storm"},
+			[96] = {"Thunderstorm, Hail", "storm", "storm", "storm"}, [99] = {"Thunderstorm, Hail", "storm", "storm", "storm"},
+		}
+		-- A code's name, icon and kind (clear, cloudy, fog, rain, snow, storm)
+		function macWeather.describe(code, isDay)
+			local entry = CODES[tonumber(code) or -1] or {"Unknown", "cloudy", "cloudy", "cloudy"}
+			return entry[1], ICONS[if isDay == false or isDay == 0 then entry[3] else entry[2]], entry[4]
+		end
+		-- The sky behind a forecast: top and bottom colors for its kind, by day or night
+		local SKIES = {
+			clear = {{56, 140, 236}, {120, 186, 250}, {14, 26, 64}, {38, 56, 106}},
+			cloudy = {{96, 120, 150}, {146, 162, 184}, {30, 38, 54}, {58, 66, 84}},
+			fog = {{128, 138, 150}, {172, 178, 186}, {44, 48, 56}, {74, 78, 86}},
+			rain = {{66, 84, 110}, {104, 120, 142}, {22, 28, 42}, {48, 56, 72}},
+			snow = {{126, 150, 180}, {190, 202, 218}, {40, 48, 66}, {78, 88, 108}},
+			storm = {{52, 50, 72}, {88, 82, 108}, {18, 16, 30}, {44, 40, 60}},
+		}
+		function macWeather.sky(kind, isDay)
+			local sky = SKIES[kind] or SKIES.cloudy
+			local top, bottom = if isDay == false or isDay == 0 then sky[3] else sky[1], if isDay == false or isDay == 0 then sky[4] else sky[2]
+			return Color3.fromRGB(top[1], top[2], top[3]), Color3.fromRGB(bottom[1], bottom[2], bottom[3])
+		end
+
+		local function get(url)
+			local send = (syn and syn.request) or http_request or request or (http and http.request)
+			if not send then
+				return nil, "This executor can't make web requests."
+			end
+			local ok, response = pcall(send, {Url = url, Method = "GET", Headers = {["User-Agent"] = "macOS-in-Roblox"}})
+			if not ok or type(response) ~= "table" then
+				return nil, "Couldn't reach the weather service. Check your connection."
+			elseif tonumber(response.StatusCode) ~= 200 then
+				return nil, "The weather service answered " .. tostring(response.StatusCode) .. "."
+			end
+			local decoded, data = pcall(HttpService.JSONDecode, HttpService, response.Body or "")
+			if not decoded or type(data) ~= "table" then
+				return nil, "The weather service's answer couldn't be read."
+			end
+			return data
+		end
+
+		-- °C or °F: the setting, else °F only where it's used (the US and a few others)
+		local guessed = nil
+		function macWeather.unit()
+			if macSettings.weatherUnit == "c" or macSettings.weatherUnit == "f" then
+				return macSettings.weatherUnit
+			end
+			if not guessed then
+				local ok, country = pcall(function()
+					return game:GetService("LocalizationService"):GetCountryRegionForPlayerAsync(player)
+				end)
+				guessed = if ok and ({US = true, LR = true, MM = true, BS = true, KY = true, PW = true})[tostring(country)] then "f" else "c"
+			end
+			return guessed
+		end
+		function macWeather.setUnit(unit)
+			macSettings.weatherUnit = if unit == "f" then "f" else "c"
+			saveMacSettings()
+		end
+
+		-- Places, as {name, region, country, latitude, longitude}
+		local function placeOf(item)
+			return {
+				name = tostring(item.name or item.city or "?"), region = tostring(item.admin1 or item.region or ""),
+				country = tostring(item.country or item.country_name or ""), latitude = tonumber(item.latitude), longitude = tonumber(item.longitude),
+			}
+		end
+		function macWeather.describePlace(place)
+			local parts = {place.name}
+			if place.region ~= "" and place.region ~= place.name then
+				table.insert(parts, place.region)
+			end
+			if place.country ~= "" then
+				table.insert(parts, place.country)
+			end
+			return table.concat(parts, ", ")
+		end
+		-- Up to 8 places called `query`
+		function macWeather.search(query)
+			query = tostring(query or ""):match("^%s*(.-)%s*$")
+			if query == "" then
+				return {}
+			end
+			local data, problem = get("https://geocoding-api.open-meteo.com/v1/search?count=8&language=en&format=json&name=" .. HttpService:UrlEncode(query))
+			if not data then
+				return nil, problem
+			end
+			local out = {}
+			for _, item in ipairs(type(data.results) == "table" and data.results or {}) do
+				local place = placeOf(item)
+				if place.latitude and place.longitude then
+					table.insert(out, place)
+				end
+			end
+			return out
+		end
+		function macWeather.places()
+			if type(macSettings.weatherPlaces) ~= "table" then
+				macSettings.weatherPlaces = {}
+			end
+			return macSettings.weatherPlaces
+		end
+		function macWeather.addPlace(place)
+			local list = macWeather.places()
+			for _, saved in ipairs(list) do
+				if math.abs(saved.latitude - place.latitude) < 0.01 and math.abs(saved.longitude - place.longitude) < 0.01 then
+					return saved
+				end
+			end
+			local copy = {name = place.name, region = place.region, country = place.country, latitude = place.latitude, longitude = place.longitude}
+			table.insert(list, copy)
+			saveMacSettings()
+			return copy
+		end
+		function macWeather.removePlace(place)
+			local list = macWeather.places()
+			local at = table.find(list, place)
+			if at then
+				table.remove(list, at)
+				saveMacSettings()
+			end
+		end
+
+		-- My Location: "allowed", "denied" or nil (not asked yet)
+		function macWeather.locationChoice()
+			local choice = macSettings.weatherLocation
+			return if choice == "allowed" or choice == "denied" then choice else nil
+		end
+		function macWeather.setLocationChoice(choice)
+			macSettings.weatherLocation = choice
+			saveMacSettings()
+		end
+		-- Roughly where you are, from your internet address (kept 30 minutes),
+		-- only once it's allowed; nil and why otherwise
+		local here = nil
+		function macWeather.locate()
+			if macWeather.locationChoice() ~= "allowed" then
+				return nil, "Weather isn't allowed to use your location."
+			end
+			if here and os.clock() - here.at < 1800 then
+				return here.place
+			end
+			local data = get("https://ipwho.is/")
+			local place = nil
+			if data and data.success ~= false and tonumber(data.latitude) then
+				place = placeOf({city = data.city, region = data.region, country = data.country, latitude = data.latitude, longitude = data.longitude})
+			else
+				data = get("https://ipapi.co/json/")
+				if data and tonumber(data.latitude) then
+					place = placeOf({city = data.city, region = data.region, country = data.country_name, latitude = data.latitude, longitude = data.longitude})
+				end
+			end
+			if not place then
+				return nil, "Couldn't work out where you are."
+			end
+			place.mine = true
+			here = {at = os.clock(), place = place}
+			return place
+		end
+
+		-- The forecast for a place (kept 10 minutes): {unit, now, hours (the
+		-- next 24), days (10), aqi?}; nil and why if it can't be had
+		local cache = {}
+		local DAY_NAMES = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+		local function hourLabel(stamp)
+			local hour = tonumber(tostring(stamp):match("T(%d%d)")) or 0
+			return (if hour % 12 == 0 then 12 else hour % 12) .. (if hour < 12 then "AM" else "PM")
+		end
+		local function clockLabel(stamp)
+			local hour, minute = tostring(stamp):match("T(%d%d):(%d%d)")
+			hour, minute = tonumber(hour) or 0, tonumber(minute) or 0
+			return string.format("%d:%02d %s", if hour % 12 == 0 then 12 else hour % 12, minute, if hour < 12 then "AM" else "PM")
+		end
+		local function dayLabel(stamp, index)
+			if index == 1 then
+				return "Today"
+			end
+			local y, m, d = tostring(stamp):match("(%d+)-(%d+)-(%d+)")
+			local ok, time = pcall(os.time, {year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12})
+			return if ok and time then DAY_NAMES[tonumber(os.date("!*t", time).wday)] or "?" else "?"
+		end
+		function macWeather.forecast(place, fresh)
+			local unit = macWeather.unit()
+			local key = string.format("%.3f,%.3f,%s", place.latitude, place.longitude, unit)
+			local saved = cache[key]
+			if saved and not fresh and os.clock() - saved.at < 600 then
+				return saved.data
+			end
+			local f = unit == "f"
+			local data, problem = get(string.format("https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&timezone=auto&forecast_days=10", place.latitude, place.longitude)
+				.. "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,is_day,wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl,visibility,uv_index,precipitation"
+				.. "&hourly=temperature_2m,weather_code,is_day,precipitation_probability"
+				.. "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,sunrise,sunset,uv_index_max"
+				.. (if f then "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch" else ""))
+			if not data then
+				return nil, problem
+			end
+			local current, hourly, daily = data.current or {}, data.hourly or {}, data.daily or {}
+			local out = {
+				unit = unit, timezone = data.timezone,
+				now = {
+					temp = tonumber(current.temperature_2m), feels = tonumber(current.apparent_temperature), humidity = tonumber(current.relative_humidity_2m),
+					code = tonumber(current.weather_code), isDay = current.is_day == 1, wind = tonumber(current.wind_speed_10m),
+					windFrom = tonumber(current.wind_direction_10m), gusts = tonumber(current.wind_gusts_10m), pressure = tonumber(current.pressure_msl),
+					visibility = tonumber(current.visibility), uv = tonumber(current.uv_index), precipitation = tonumber(current.precipitation),
+					time = current.time,
+				},
+				hours = {}, days = {},
+			}
+			-- The next 24 hours, from the one it is now
+			local nowHour = tostring(current.time or ""):sub(1, 13)
+			local start = 1
+			for i, stamp in ipairs(hourly.time or {}) do
+				if tostring(stamp):sub(1, 13) == nowHour then
+					start = i
+					break
+				end
+			end
+			for i = start, math.min(start + 23, #(hourly.time or {})) do
+				table.insert(out.hours, {
+					label = if i == start then "Now" else hourLabel(hourly.time[i]), temp = tonumber(hourly.temperature_2m[i]),
+					code = tonumber(hourly.weather_code[i]), isDay = hourly.is_day[i] == 1, rain = tonumber(hourly.precipitation_probability[i]),
+				})
+			end
+			for i, stamp in ipairs(daily.time or {}) do
+				table.insert(out.days, {
+					label = dayLabel(stamp, i), code = tonumber(daily.weather_code[i]), high = tonumber(daily.temperature_2m_max[i]),
+					low = tonumber(daily.temperature_2m_min[i]), rain = tonumber(daily.precipitation_probability_max[i]),
+					rainSum = tonumber(daily.precipitation_sum[i]), sunrise = clockLabel(daily.sunrise[i]), sunset = clockLabel(daily.sunset[i]),
+					uv = tonumber(daily.uv_index_max[i]),
+				})
+			end
+			-- Air quality (a separate service; the forecast doesn't need it)
+			local air = get(string.format("https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%.4f&longitude=%.4f&current=us_aqi,european_aqi,pm2_5&timezone=auto", place.latitude, place.longitude))
+			if air and type(air.current) == "table" and tonumber(air.current.us_aqi) then
+				out.aqi = {us = tonumber(air.current.us_aqi), eu = tonumber(air.current.european_aqi), pm25 = tonumber(air.current.pm2_5)}
+			end
+			cache[key] = {at = os.clock(), data = out}
+			return out
+		end
+
+		-- Words for the tiles (and Ask)
+		function macWeather.uvWord(uv)
+			uv = tonumber(uv) or 0
+			return if uv < 3 then "Low" elseif uv < 6 then "Moderate" elseif uv < 8 then "High" elseif uv < 11 then "Very High" else "Extreme"
+		end
+		function macWeather.aqiWord(aqi)
+			aqi = tonumber(aqi) or 0
+			return if aqi <= 50 then "Good" elseif aqi <= 100 then "Moderate" elseif aqi <= 150 then "Unhealthy for Sensitive Groups"
+				elseif aqi <= 200 then "Unhealthy" elseif aqi <= 300 then "Very Unhealthy" else "Hazardous"
+		end
+		function macWeather.compass(degrees)
+			local points = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"}
+			return points[math.floor(((tonumber(degrees) or 0) + 22.5) / 45) % 8 + 1]
+		end
+		local function round(value)
+			return if value then math.round(value) else "–"
+		end
+		-- A forecast in a few lines, for Ask
+		function macWeather.summary(place, data)
+			local u = if data.unit == "f" then "°F" else "°C"
+			local speed = if data.unit == "f" then " mph" else " km/h"
+			local now = data.now
+			local name = macWeather.describe(now.code, now.isDay)
+			local lines = {
+				string.format("%s%s: now %s%s and %s (feels like %s%s), humidity %s%%, wind %s%s from the %s.",
+					macWeather.describePlace(place), if place.mine then " (the user's location, from their internet address)" else "",
+					round(now.temp), u, name:lower(), round(now.feels), u, round(now.humidity), round(now.wind), speed, macWeather.compass(now.windFrom)),
+			}
+			if data.aqi then
+				table.insert(lines, string.format("Air quality: US AQI %s (%s).", round(data.aqi.us), macWeather.aqiWord(data.aqi.us)))
+			end
+			for i, day in ipairs(data.days) do
+				if i > 7 then
+					break
+				end
+				table.insert(lines, string.format("%s: %s, high %s%s, low %s%s, %s%% chance of rain%s", day.label, (macWeather.describe(day.code, true)),
+					round(day.high), u, round(day.low), u, round(day.rain), if i == 1 then ", sunrise " .. day.sunrise .. ", sunset " .. day.sunset else ""))
+			end
+			return table.concat(lines, "\n")
+		end
+	end
+
+	-- ---------- Weather (the app) ----------
+	-- Places down the side (My Location first, once allowed, then the cities
+	-- you add with the search box; right-click one to remove it), and the
+	-- chosen one's weather: now, the next 24 hours, 10 days and the details,
+	-- over a sky that matches it. °C/°F and refresh are top right.
+	appBuilders.weather = function(args)
+		local WHITE = Color3.new(1, 1, 1)
+		local weatherApp = nil
+		for _, app in ipairs(MAC_APPS) do
+			if app.id == "weather" then
+				weatherApp = app
+			end
+		end
+		openWindow({
+			app = "weather", title = "", menuName = "Weather", width = 900, height = 620, minWidth = 720, minHeight = 480,
+			dark = true, background = Color3.fromRGB(22, 28, 40), sidebarWidth = 236,
+			build = function(win)
+				local state = {selected = nil, generation = 0}
+				-- The sky behind everything (the window's own corners)
+				local sky = macNew("Frame", {Name = "Sky", BorderSizePixel = 0, BackgroundColor3 = WHITE, Size = UDim2.fromScale(1, 1), ZIndex = 1, Parent = win.body})
+				macCorner(sky, D.windowRadius)
+				local skyGradient = macNew("UIGradient", {Rotation = 90, Parent = sky})
+				local function paintSky(top, bottom)
+					skyGradient.Color = ColorSequence.new(top, bottom)
+				end
+				paintSky(macWeather.sky("clear", false))
+
+				-- ---- Sidebar: search and places ----
+				local sidebar = win.sidebar
+				sidebar.BackgroundTransparency = 0.25
+				local search = macNew("TextBox", {
+					BackgroundColor3 = C.line, BackgroundTransparency = 0.9, BorderSizePixel = 0, Position = UDim2.fromOffset(12, 44),
+					Size = UDim2.new(1, -24, 0, 30), ClearTextOnFocus = false, Text = "", PlaceholderText = "Search for a city",
+					TextColor3 = C.ink, PlaceholderColor3 = C.inkSoft, FontFace = macFont(Enum.FontWeight.Regular), TextSize = 13,
+					TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3, Parent = sidebar,
+				})
+				macCorner(search, 8)
+				macNew("UIPadding", {PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = search})
+				local list = macNew("ScrollingFrame", {
+					BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.fromOffset(0, 84), Size = UDim2.new(1, 0, 1, -84),
+					CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 4, ScrollBarImageColor3 = C.inkSoft, ZIndex = 3, Parent = sidebar,
+				})
+				macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Center, Parent = list})
+				macNew("UIPadding", {PaddingBottom = UDim.new(0, 10), Parent = list})
+				-- Search results, over the list while there are some
+				local results = macNew("Frame", {
+					BackgroundColor3 = C.menu, BorderSizePixel = 0, Position = UDim2.fromOffset(12, 78), Size = UDim2.new(1, -24, 0, 0),
+					AutomaticSize = Enum.AutomaticSize.Y, Visible = false, ZIndex = 8, Parent = sidebar,
+				})
+				macCorner(results, 10)
+				macStroke(results, C.line, 0.85, 1)
+				macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Parent = results})
+				macNew("UIPadding", {PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4), Parent = results})
+
+				-- ---- Main: the chosen place's weather ----
+				local main = macNew("ScrollingFrame", {
+					BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), CanvasSize = UDim2.new(),
+					AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 5, ScrollBarImageColor3 = WHITE, ScrollBarImageTransparency = 0.6,
+					ScrollingDirection = Enum.ScrollingDirection.Y, ZIndex = 2, Parent = win.content,
+				})
+				local page = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, -8, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, ZIndex = 2, Parent = main})
+				macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 14), HorizontalAlignment = Enum.HorizontalAlignment.Center, Parent = page})
+				macNew("UIPadding", {PaddingLeft = UDim.new(0, 16), PaddingRight = UDim.new(0, 16), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 18), Parent = page})
+				-- °C/°F and refresh, top right of the window
+				local controls = macNew("Frame", {BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 11), Size = UDim2.fromOffset(120, 28), ZIndex = 7, Parent = win.body})
+				local unitButton = macButton(controls, {Size = UDim2.fromOffset(84, 28), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.75, ZIndex = 7})
+				macCorner(unitButton, 14)
+				local unitLabel = macLabel(unitButton, "", 13, Enum.FontWeight.SemiBold, WHITE, {Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, RichText = true, ZIndex = 8})
+				local refreshButton = macButton(controls, {AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.fromOffset(28, 28), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.75, ZIndex = 7})
+				macCorner(refreshButton, 14)
+				macImage(refreshButton, I.reload, 14, WHITE, {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 8})
+				local function paintUnit()
+					local f = macWeather.unit() == "f"
+					unitLabel.Text = if f then '<font transparency="0.5">°C</font>  °F' else '°C  <font transparency="0.5">°F</font>'
+				end
+				paintUnit()
+
+				-- Pieces for the page
+				local function panel(order, title, height)
+					local box = macNew("Frame", {
+						BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.8, BorderSizePixel = 0,
+						Size = UDim2.new(1, 0, 0, height or 0), AutomaticSize = if height then Enum.AutomaticSize.None else Enum.AutomaticSize.Y,
+						LayoutOrder = order, ZIndex = 2, Parent = page,
+					})
+					macCorner(box, 14)
+					macStroke(box, WHITE, 0.88, 1)
+					if title then
+						macLabel(box, title, 11, Enum.FontWeight.SemiBold, WHITE, {
+							Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -28, 0, 16), TextTransparency = 0.4, ZIndex = 3,
+						})
+					end
+					return box
+				end
+				local function degrees(value)
+					return if value then math.round(value) .. "°" else "–"
+				end
+				local function message(text, retry)
+					page:ClearAllChildren()
+					macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 14), HorizontalAlignment = Enum.HorizontalAlignment.Center, Parent = page})
+					macNew("UIPadding", {PaddingLeft = UDim.new(0, 16), PaddingRight = UDim.new(0, 16), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 18), Parent = page})
+					macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 110), LayoutOrder = 0, Parent = page})
+					macLabel(page, text, 15, Enum.FontWeight.Medium, WHITE, {
+						Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center,
+						TextTransparency = 0.15, LayoutOrder = 1, ZIndex = 2,
+					})
+					if retry then
+						local again = macButton(page, {Size = UDim2.fromOffset(90, 30), BackgroundColor3 = WHITE, BackgroundTransparency = 0.8, LayoutOrder = 2, ZIndex = 2})
+						macCorner(again, 15)
+						macLabel(again, "Try Again", 13, Enum.FontWeight.SemiBold, WHITE, {Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 3})
+						again.MouseButton1Click:Connect(retry)
+					end
+				end
+
+				-- Draws a forecast on the page
+				local function draw(place, data)
+					page:ClearAllChildren()
+					macNew("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 14), HorizontalAlignment = Enum.HorizontalAlignment.Center, Parent = page})
+					macNew("UIPadding", {PaddingLeft = UDim.new(0, 16), PaddingRight = UDim.new(0, 16), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 18), Parent = page})
+					local now, today = data.now, data.days[1] or {}
+					local name, _, kind = macWeather.describe(now.code, now.isDay)
+					paintSky(macWeather.sky(kind, now.isDay))
+					win.setTitle("")
+					-- Now: the place, the temperature, the sky, today's high and low
+					local header = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 170), LayoutOrder = 1, ZIndex = 2, Parent = page})
+					local function line(text, size, weight, y, height, fade)
+						return macLabel(header, text, size, weight, WHITE, {
+							Position = UDim2.fromOffset(0, y), Size = UDim2.new(1, 0, 0, height), TextXAlignment = Enum.TextXAlignment.Center,
+							TextTransparency = fade or 0, ZIndex = 3,
+						})
+					end
+					local where = {}
+					for _, part in ipairs({place.region, place.country}) do
+						if type(part) == "string" and part ~= "" and part ~= place.name then
+							table.insert(where, part)
+						end
+					end
+					line(if place.mine then "My Location" else table.concat(where, ", "), 13, Enum.FontWeight.SemiBold, 6, 16, 0.3)
+					line(place.name, 30, Enum.FontWeight.Medium, 22, 36)
+					line(degrees(now.temp), 76, Enum.FontWeight.Light, 56, 80)
+					line(name, 18, Enum.FontWeight.Medium, 132, 22, 0.1)
+					line("H:" .. degrees(today.high) .. "   L:" .. degrees(today.low), 15, Enum.FontWeight.Medium, 152, 18, 0.1)
+
+					-- The next 24 hours
+					local hourly = panel(2, "HOURLY FORECAST", 128)
+					local strip = macNew("ScrollingFrame", {
+						BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.fromOffset(8, 30), Size = UDim2.new(1, -16, 1, -34),
+						CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.X, ScrollBarThickness = 3, ScrollBarImageColor3 = WHITE,
+						ScrollBarImageTransparency = 0.7, ScrollingDirection = Enum.ScrollingDirection.X, ZIndex = 3, Parent = hourly,
+					})
+					macNew("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder, Parent = strip})
+					for i, hour in ipairs(data.hours) do
+						local cell = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(58, 86), LayoutOrder = i, ZIndex = 3, Parent = strip})
+						macLabel(cell, hour.label, 12, Enum.FontWeight.SemiBold, WHITE, {Size = UDim2.new(1, 0, 0, 16), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 4})
+						local _, icon = macWeather.describe(hour.code, hour.isDay)
+						macImage(cell, icon, 24, WHITE, {AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 22), ZIndex = 4})
+						if hour.rain and hour.rain >= 30 then
+							macLabel(cell, math.round(hour.rain) .. "%", 10, Enum.FontWeight.SemiBold, Color3.fromRGB(120, 200, 255), {
+								Position = UDim2.fromOffset(0, 47), Size = UDim2.new(1, 0, 0, 12), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 4,
+							})
+						end
+						macLabel(cell, degrees(hour.temp), 15, Enum.FontWeight.Medium, WHITE, {Position = UDim2.fromOffset(0, 62), Size = UDim2.new(1, 0, 0, 18), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 4})
+					end
+
+					-- 10 days, each with a bar from its low to its high
+					local tenDay = panel(3, (#data.days) .. "-DAY FORECAST", 34 + #data.days * 40)
+					local coldest, warmest = math.huge, -math.huge
+					for _, day in ipairs(data.days) do
+						coldest = math.min(coldest, day.low or math.huge)
+						warmest = math.max(warmest, day.high or -math.huge)
+					end
+					local span = math.max(1, warmest - coldest)
+					for i, day in ipairs(data.days) do
+						local row = macNew("Frame", {BackgroundTransparency = 1, Position = UDim2.fromOffset(14, 30 + (i - 1) * 40), Size = UDim2.new(1, -28, 0, 40), ZIndex = 3, Parent = tenDay})
+						if i > 1 then
+							macNew("Frame", {BackgroundColor3 = WHITE, BackgroundTransparency = 0.88, BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 1), ZIndex = 3, Parent = row})
+						end
+						macLabel(row, day.label, 15, Enum.FontWeight.Medium, WHITE, {Size = UDim2.fromOffset(70, 40), ZIndex = 4})
+						local _, icon = macWeather.describe(day.code, true)
+						macImage(row, icon, 22, WHITE, {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 84, 0.5, if day.rain and day.rain >= 20 then -5 else 0), ZIndex = 4})
+						if day.rain and day.rain >= 20 then
+							macLabel(row, math.round(day.rain) .. "%", 10, Enum.FontWeight.SemiBold, Color3.fromRGB(120, 200, 255), {
+								Position = UDim2.fromOffset(78, 26), Size = UDim2.fromOffset(34, 12), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 4,
+							})
+						end
+						macLabel(row, degrees(day.low), 15, Enum.FontWeight.Medium, WHITE, {
+							Position = UDim2.fromOffset(124, 0), Size = UDim2.fromOffset(44, 40), TextXAlignment = Enum.TextXAlignment.Right, TextTransparency = 0.4, ZIndex = 4,
+						})
+						local track = macNew("Frame", {
+							BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.7, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5),
+							Position = UDim2.new(0, 178, 0.5, 0), Size = UDim2.new(1, -238, 0, 5), ZIndex = 4, Parent = row,
+						})
+						macCorner(track, 3)
+						local from, to = ((day.low or coldest) - coldest) / span, ((day.high or warmest) - coldest) / span
+						local fill = macNew("Frame", {
+							BackgroundColor3 = WHITE, BorderSizePixel = 0, Position = UDim2.fromScale(from, 0), Size = UDim2.fromScale(math.max(0.04, to - from), 1),
+							ZIndex = 5, Parent = track,
+						})
+						macCorner(fill, 3)
+						macNew("UIGradient", {Color = ColorSequence.new(Color3.fromRGB(110, 200, 250), Color3.fromRGB(255, 186, 70)), Parent = fill})
+						macLabel(row, degrees(day.high), 15, Enum.FontWeight.Medium, WHITE, {
+							AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.fromOffset(44, 40), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 4,
+						})
+					end
+
+					-- The details, as tiles
+					local tiles = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 4, ZIndex = 2, Parent = page})
+					macNew("UIGridLayout", {CellSize = UDim2.new(1 / 3, -10, 0, 124), CellPadding = UDim2.fromOffset(14, 14), SortOrder = Enum.SortOrder.LayoutOrder, Parent = tiles})
+					local f = data.unit == "f"
+					local function tile(order, icon, title, value, detail)
+						local box = macNew("Frame", {BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.8, BorderSizePixel = 0, LayoutOrder = order, ZIndex = 3, Parent = tiles})
+						macCorner(box, 14)
+						macStroke(box, WHITE, 0.88, 1)
+						macImage(box, icon, 12, WHITE, {Position = UDim2.fromOffset(14, 11), ImageTransparency = 0.4, ZIndex = 4})
+						macLabel(box, title, 11, Enum.FontWeight.SemiBold, WHITE, {Position = UDim2.fromOffset(31, 9), Size = UDim2.new(1, -40, 0, 16), TextTransparency = 0.4, ZIndex = 4})
+						macLabel(box, value, 28, Enum.FontWeight.Medium, WHITE, {Position = UDim2.fromOffset(14, 30), Size = UDim2.new(1, -28, 0, 34), TextScaled = false, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 4})
+						macLabel(box, detail, 12, Enum.FontWeight.Regular, WHITE, {
+							Position = UDim2.fromOffset(14, 70), Size = UDim2.new(1, -28, 0, 44), TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
+							TextTransparency = 0.25, ZIndex = 4,
+						})
+					end
+					local feelsNote = if not (now.feels and now.temp) then ""
+						elseif now.feels < now.temp - 2 then "Wind makes it feel colder."
+						elseif now.feels > now.temp + 2 then "Humidity makes it feel warmer."
+						else "Similar to the actual temperature."
+					tile(1, "rbxassetid://10734983134", "FEELS LIKE", degrees(now.feels), feelsNote)
+					tile(2, "rbxassetid://10747382750", "WIND", (if now.wind then math.round(now.wind) else "–") .. (if f then " mph" else " km/h"),
+						"From the " .. macWeather.compass(now.windFrom) .. (if now.gusts then ", gusts " .. math.round(now.gusts) .. (if f then " mph" else " km/h") else "") .. ".")
+					tile(3, "rbxassetid://10734883356", "HUMIDITY", (if now.humidity then math.round(now.humidity) else "–") .. "%",
+						"How much water is in the air.")
+					tile(4, "rbxassetid://10734974297", "UV INDEX", tostring(if now.uv then math.round(now.uv) else "–"),
+						macWeather.uvWord(now.uv) .. " now; " .. macWeather.uvWord(today.uv):lower() .. " at most today (" .. (if today.uv then math.round(today.uv) else "–") .. ").")
+					tile(5, "rbxassetid://10734974522", "SUNRISE", today.sunrise or "–", "Sunset: " .. (today.sunset or "–") .. ".")
+					tile(6, "rbxassetid://10734906744", "AIR QUALITY", if data.aqi then tostring(math.round(data.aqi.us)) else "–",
+						if data.aqi then macWeather.aqiWord(data.aqi.us) .. " (US AQI)." else "No air quality reading here.")
+					local rainUnit = if f then " in" else " mm"
+					tile(7, "rbxassetid://10709806277", "PRECIPITATION", (if today.rainSum then (if f then string.format("%.2f", today.rainSum) else tostring(math.round(today.rainSum * 10) / 10)) else "–") .. rainUnit,
+						"Expected today; " .. (if today.rain then math.round(today.rain) else 0) .. "% chance.")
+					tile(8, "rbxassetid://10723395708", "PRESSURE", if now.pressure then (if f then string.format("%.2f inHg", now.pressure * 0.02953) else math.round(now.pressure) .. " hPa") else "–",
+						"At sea level.")
+					tile(9, "rbxassetid://10723346959", "VISIBILITY", if now.visibility then (if f then math.round(now.visibility / 1609.34) .. " mi" else math.round(now.visibility / 1000) .. " km") else "–",
+						if now.visibility and now.visibility >= 10000 then "Perfectly clear view." else "How far you can see.")
+
+					macLabel(page, "Weather data by Open-Meteo.com (CC BY 4.0)" .. (if place.mine then " · your location from your internet address" else ""), 11, Enum.FontWeight.Regular, WHITE, {
+						Size = UDim2.new(1, 0, 0, 16), TextXAlignment = Enum.TextXAlignment.Center, TextTransparency = 0.5, LayoutOrder = 5, ZIndex = 2,
+					})
+				end
+
+				-- Shows a place's weather (fresh: not from the 10-minute store)
+				local refreshList
+				local function show(place, fresh)
+					state.selected = place
+					state.generation += 1
+					local generation = state.generation
+					refreshList()
+					if not place then
+						paintSky(macWeather.sky("clear", false))
+						message(if macWeather.locationChoice() == "allowed" then "Finding where you are…" else "Search for a city to see its weather.")
+						return
+					end
+					message("Getting the weather for " .. place.name .. "…")
+					task.spawn(function()
+						local data, problem = macWeather.forecast(place, fresh)
+						if win.closed or generation ~= state.generation then
+							return
+						end
+						if not data then
+							message(problem, function()
+								show(place, true)
+							end)
+							return
+						end
+						draw(place, data)
+					end)
+				end
+
+				-- The places down the side, each a card with its own sky
+				local mine = nil -- My Location, once found
+				function refreshList()
+					for _, child in ipairs(list:GetChildren()) do
+						if child:IsA("GuiObject") then
+							child:Destroy()
+						end
+					end
+					local places = {}
+					if mine then
+						table.insert(places, mine)
+					end
+					for _, place in ipairs(macWeather.places()) do
+						table.insert(places, place)
+					end
+					if macWeather.locationChoice() == "denied" then
+						local use = macButton(list, {Size = UDim2.new(1, -20, 0, 30), BackgroundColor3 = C.line, BackgroundTransparency = 0.9, LayoutOrder = 0, ZIndex = 4})
+						macCorner(use, 8)
+						macImage(use, "rbxassetid://10734906744", 13, C.ink, {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 10, 0.5, 0), ZIndex = 5})
+						macLabel(use, "Use My Location", 13, Enum.FontWeight.Medium, C.ink, {Position = UDim2.fromOffset(30, 0), Size = UDim2.new(1, -36, 1, 0), ZIndex = 5})
+						use.MouseButton1Click:Connect(function()
+							macWeather.setLocationChoice(nil)
+							task.spawn(win.askForLocation)
+						end)
+					end
+					for i, place in ipairs(places) do
+						local card = macButton(list, {Size = UDim2.new(1, -20, 0, 72), BackgroundColor3 = WHITE, BackgroundTransparency = 0, LayoutOrder = i, ZIndex = 4})
+						macCorner(card, 12)
+						local gradient = macNew("UIGradient", {Rotation = 90, Color = ColorSequence.new(macWeather.sky("cloudy", true)), Parent = card})
+						if state.selected == place then
+							macStroke(card, WHITE, 0.2, 2)
+						end
+						macLabel(card, if place.mine then "My Location" else place.name, 15, Enum.FontWeight.SemiBold, WHITE, {
+							Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -80, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 5,
+						})
+						macLabel(card, if place.mine then place.name else (if place.country ~= "" then place.country else place.region), 11, Enum.FontWeight.Medium, WHITE, {
+							Position = UDim2.fromOffset(12, 26), Size = UDim2.new(1, -80, 0, 14), TextTruncate = Enum.TextTruncate.AtEnd, TextTransparency = 0.2, ZIndex = 5,
+						})
+						local temp = macLabel(card, "", 28, Enum.FontWeight.Light, WHITE, {
+							AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 4), Size = UDim2.fromOffset(70, 34), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 5,
+						})
+						local condition = macLabel(card, "", 11, Enum.FontWeight.Medium, WHITE, {
+							Position = UDim2.fromOffset(12, 50), Size = UDim2.new(1, -100, 0, 14), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 5,
+						})
+						local range = macLabel(card, "", 11, Enum.FontWeight.Medium, WHITE, {
+							AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 50), Size = UDim2.fromOffset(90, 14), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 5,
+						})
+						card.MouseButton1Click:Connect(function()
+							show(place)
+						end)
+						if not place.mine then
+							card.MouseButton2Click:Connect(function()
+								showContextMenu({
+									{"Remove " .. place.name, function()
+										macWeather.removePlace(place)
+										if state.selected == place then
+											show(mine or macWeather.places()[1])
+										else
+											refreshList()
+										end
+									end},
+								})
+							end)
+						end
+						task.spawn(function()
+							local data = macWeather.forecast(place)
+							if not data or not card.Parent then
+								return
+							end
+							local name, _, kind = macWeather.describe(data.now.code, data.now.isDay)
+							gradient.Color = ColorSequence.new(macWeather.sky(kind, data.now.isDay))
+							temp.Text = degrees(data.now.temp)
+							condition.Text = name
+							local today = data.days[1] or {}
+							range.Text = "H:" .. degrees(today.high) .. " L:" .. degrees(today.low)
+						end)
+					end
+				end
+
+				-- Searching: Enter looks the name up; a result is added and shown
+				local function clearResults()
+					for _, child in ipairs(results:GetChildren()) do
+						if child:IsA("GuiObject") then
+							child:Destroy()
+						end
+					end
+					results.Visible = false
+				end
+				local function addAndShow(place)
+					clearResults()
+					search.Text = ""
+					show(macWeather.addPlace(place))
+				end
+				win.weatherFind = function(query)
+					local found, problem = macWeather.search(query)
+					clearResults()
+					if not found or #found == 0 then
+						local row = macLabel(results, if found then "No places called “" .. query .. "”." else problem, 12, Enum.FontWeight.Medium, C.inkSoft, {
+							Size = UDim2.new(1, 0, 0, 30), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 9,
+						})
+						row.LayoutOrder = 1
+						results.Visible = true
+						return found
+					end
+					for i, place in ipairs(found) do
+						local row = macButton(results, {Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = C.accent, LayoutOrder = i, ZIndex = 9})
+						macLabel(row, place.name, 13, Enum.FontWeight.SemiBold, C.ink, {Position = UDim2.fromOffset(10, 3), Size = UDim2.new(1, -20, 0, 16), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 10})
+						macLabel(row, macWeather.describePlace(place):sub(#place.name + 3), 11, Enum.FontWeight.Regular, C.inkSoft, {
+							Position = UDim2.fromOffset(10, 18), Size = UDim2.new(1, -20, 0, 14), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 10,
+						})
+						row.MouseEnter:Connect(function()
+							row.BackgroundTransparency = 0.6
+						end)
+						row.MouseLeave:Connect(function()
+							row.BackgroundTransparency = 1
+						end)
+						row.MouseButton1Click:Connect(function()
+							addAndShow(place)
+						end)
+					end
+					results.Visible = true
+					return found
+				end
+				search.FocusLost:Connect(function(enter)
+					if enter and search.Text:match("%S") then
+						task.spawn(win.weatherFind, search.Text)
+					elseif not search.Text:match("%S") then
+						clearResults()
+					end
+				end)
+
+				unitButton.MouseButton1Click:Connect(function()
+					macWeather.setUnit(if macWeather.unit() == "f" then "c" else "f")
+					paintUnit()
+					show(state.selected)
+				end)
+				refreshButton.MouseButton1Click:Connect(function()
+					show(state.selected, true)
+				end)
+
+				-- My Location: asked once, like macOS's prompt; Use My Location asks again
+				function win.askForLocation()
+					if macWeather.locationChoice() == nil then
+						local allowed = showAlert({
+							icon = function(alertPanel)
+								local holder = macNew("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(52, 52), LayoutOrder = 1, Parent = alertPanel})
+								if weatherApp then
+									macAppTile(holder, weatherApp, 52)
+								end
+							end,
+							width = 320, noReturn = true,
+							title = "“Weather” would like to use your current location.",
+							message = "Weather works out roughly where you are (your town) from your internet address, through ipwho.is, to show your local forecast.",
+							note = "Without it you can still add any city with the search box.",
+							cancel = "Don't Allow", confirm = "Allow",
+						})
+						macWeather.setLocationChoice(if allowed then "allowed" else "denied")
+					end
+					if macWeather.locationChoice() == "allowed" then
+						local place = macWeather.locate()
+						mine = place
+						if place and not win.closed and (state.selected == nil or state.selected.mine) then
+							show(place)
+							return
+						end
+					else
+						mine = nil
+					end
+					if not win.closed then
+						show(state.selected or macWeather.places()[1])
+					end
+				end
+
+				-- Ask and Spotlight: a place to show ({query = "Tokyo"})
+				function win.handle(request)
+					local query = request and tostring(request.query or ""):match("^%s*(.-)%s*$")
+					if query and query ~= "" then
+						task.spawn(function()
+							local found = macWeather.search(query)
+							if found and found[1] and not win.closed then
+								addAndShow(found[1])
+							end
+						end)
+					end
+				end
+
+				show(macWeather.places()[1])
+				task.spawn(function()
+					task.wait(0.4) -- (the window opens first)
+					if not win.closed then
+						win.askForLocation()
+						if args and args.query then
+							win.handle(args)
+						end
+					end
+				end)
+			end,
+		})
+	end
+
 	-- ---------- Notifications ----------
 	-- A banner in the top right, like macOS's: an app's icon, a title and a
 	-- line of text. It slides in, stays 5 seconds, and clicking it runs
@@ -20381,6 +21443,7 @@ In "notes", say in one or two short sentences what you changed.]]
 			terminal = "console shell command luau", settings = "preferences system", youtube = "video videos shorts live stream watch", timer = "clock stopwatch countdown alarm",
 			chat = "messages roblox whisper talk",
 			lyrics = "lyric studio lyrics sync karaoke words clean up",
+			weather = "forecast temperature rain snow sun wind city cloudy",
 		}
 		for _, app in ipairs(MAC_APPS) do
 			table.insert(spotlightItems, {title = app.name, kind = "Application", keywords = appWords[app.id], tile = app, action = function()
@@ -20393,6 +21456,11 @@ In "notes", say in one or two short sentences what you changed.]]
 		table.insert(spotlightItems, {title = "About This Mac", kind = "Application", tile = finderTile, action = function()
 			openApp("about")
 		end})
+		table.insert(spotlightItems, {title = "Mission Control", kind = "Application", keywords = "windows all open apps expose overview spaces",
+			icon = "rbxassetid://10723424646", action = function() -- (Lucide "layout-dashboard")
+				-- (after Spotlight has gone)
+				task.delay(0.15, missionControl.toggle, true)
+			end})
 		local paneWords = {
 			["Wi-Fi"] = "wifi internet network ping", Battery = "power", General = "startup screen redownload assets",
 			Appearance = "dark mode light mode theme", Wallpaper = "background desktop 3d scene", Ask = "claude ai api key siri",
@@ -21751,7 +22819,7 @@ In "notes", say in one or two short sentences what you changed.]]
 			end
 			local TOOLS = [==[[
 {"name":"get_desktop_state","description":"What's on the screen now: the open windows (front first, with the ids window_action takes), the focused one, Light or Dark appearance, the background, Wi-Fi and ping, what Music is playing, the time and the screen size.","input_schema":{"type":"object","properties":{}}},
-{"name":"open_app","description":"Opens an app, or brings it to the front if it's already open. trash opens the Trash in Finder; about opens About This Mac. safari is a real web browser (it needs the PC helper running on the user's PC); give it a url to open a page or a search.","input_schema":{"type":"object","properties":{"app":{"type":"string","enum":["finder","notes","chat","terminal","music","lyrics","youtube","safari","timer","settings","trash","about"]},"settings_pane":{"type":"string","enum":["Wi-Fi","Battery","General","Appearance","Wallpaper","Roblox","Ask","About"],"description":"For settings: which pane to show."},"url":{"type":"string","description":"For safari: a web address, or words to search for."}},"required":["app"]}},
+{"name":"open_app","description":"Opens an app, or brings it to the front if it's already open. trash opens the Trash in Finder; about opens About This Mac. safari is a real web browser (it needs the PC helper running on the user's PC); give it a url to open a page or a search.","input_schema":{"type":"object","properties":{"app":{"type":"string","enum":["finder","notes","chat","terminal","music","lyrics","youtube","safari","timer","weather","settings","trash","about"]},"settings_pane":{"type":"string","enum":["Wi-Fi","Battery","General","Appearance","Wallpaper","Roblox","Ask","About"],"description":"For settings: which pane to show."},"url":{"type":"string","description":"For safari: a web address, or words to search for."}},"required":["app"]}},
 {"name":"window_action","description":"Focuses, closes, minimizes, restores (un-minimizes) or zooms a window. Window ids come from get_desktop_state.","input_schema":{"type":"object","properties":{"window_id":{"type":"integer"},"action":{"type":"string","enum":["focus","close","minimize","restore","zoom"]}},"required":["window_id","action"]}},
 {"name":"list_folder","description":"Lists a folder in the workspace (what Finder shows). Paths are relative to the workspace with forward slashes; an empty path is the workspace itself.","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
 {"name":"search_files","description":"Finds files and folders in the workspace (a few levels deep) whose names contain the text.","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
@@ -21763,10 +22831,11 @@ In "notes", say in one or two short sentences what you changed.]]
 {"name":"widgets","description":"The desktop's widgets: list them, add one (kind clock or batteries, size small or medium; it goes in the first free spot), remove one (index from list), or edit (opens the Edit Widgets gallery for the user).","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove","edit"]},"kind":{"type":"string","enum":["clock","batteries"]},"size":{"type":"string","enum":["small","medium"]},"index":{"type":"integer"}},"required":["action"]}},
 {"name":"file_action","description":"Works with files and folders in the workspace, like Finder: make_folder (path: the new folder), move (path to the folder or path `to`), rename (path, to: the new name), duplicate (path), trash (path: into the Trash, where put_back can bring it back), put_back (path: something in the Trash, as list_folder shows it under coolui_assets/Trash), empty_trash (shows the user the Empty Trash confirmation; they can cancel; it can't be undone). The desktop shows the workspace's Desktop folder.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["make_folder","move","rename","duplicate","trash","put_back","empty_trash"]},"path":{"type":"string"},"to":{"type":"string"}},"required":["action"]}},
 {"name":"chat","description":"The game's chat, as the Chat app shows it. read: the latest messages in a channel (server, team, global, or a player's name for your whispers with them). send: posts text as the user, only after they allow it in a permission prompt that shows the exact message and where it goes (they can say no); to a player's name it's a private whisper. Roblox's chat filter and rules apply. Only send when the user asked you to.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["read","send"]},"channel":{"type":"string","description":"server (default), team, global, or a player's username or display name."},"text":{"type":"string","description":"For send."}},"required":["action"]}},
-{"name":"system_action","description":"Locks the screen, or shows the user the confirmation for Sleep, Restart or Shut Down (they can cancel). If it goes ahead, that's the end of your turn.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["lock_screen","sleep","restart","shut_down"]}},"required":["action"]}},
+{"name":"system_action","description":"Locks the screen, or shows the user the confirmation for Sleep, Restart or Shut Down (they can cancel); if it goes ahead, that's the end of your turn. mission_control shows Mission Control: every open window at once, shrunk and spread out, for the user to pick one (they click one, or anywhere else to go back).","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["lock_screen","sleep","restart","shut_down","mission_control"]}},"required":["action"]}},
 {"name":"copy_to_clipboard","description":"Puts text on the user's clipboard.","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},
 {"name":"start_timer","description":"Starts a countdown in the Timer app. When it's done the user hears a chime and sees a banner.","input_schema":{"type":"object","properties":{"seconds":{"type":"integer","description":"How long, in seconds (1 to 86399)."}},"required":["seconds"]}},
 {"name":"youtube","description":"Opens the YouTube app on a search or a YouTube link. With play true it plays the top result (or the link). kind picks videos, Shorts or live streams. Watching needs the PC helper (macos_helper.py) running on the user's PC; if it isn't, the app shows how to start it.","input_schema":{"type":"object","properties":{"query":{"type":"string","description":"What to search for, or a YouTube link."},"kind":{"type":"string","enum":["video","shorts","live"]},"play":{"type":"boolean"}},"required":["query"]}},
+{"name":"weather","description":"The weather for a place (a city's name, best with its country), or, with place left out, where the user is (worked out from their internet address, only if they've allowed Weather to use their location): now, air quality and the next 7 days, in the user's units. open true also shows it in the Weather app.","input_schema":{"type":"object","properties":{"place":{"type":"string"},"open":{"type":"boolean"}}}},
 {"name":"get_batteries","description":"The charge of the PC's battery and of its wireless devices (headphones, mice, keyboards, controllers over Bluetooth or a USB receiver like Logitech's LIGHTSPEED), as the PC helper reads them, with hours left when the device says. Needs the PC helper running; Logitech devices also need Logitech G HUB running.","input_schema":{"type":"object","properties":{}}},
 {"name":"youtube_download","description":"Downloads a YouTube video onto the user's PC through the PC helper, into the YouTube app's Downloads (its library), where it then plays from the PC. query: a YouTube link, or words to search for (the top video is downloaded). It waits up to about 45 seconds; a longer download carries on by itself. open_downloads true shows the YouTube app on its Downloads tab. Needs the PC helper running.","input_schema":{"type":"object","properties":{"query":{"type":"string"},"open_downloads":{"type":"boolean"}},"required":["query"]}},
 {"name":"run_terminal","description":"Runs a line in the Terminal app, only after the user allows it in a permission prompt that shows them exactly what will run (they can say no). Terminal's commands are ls, cd, pwd, cat, echo, date, whoami, open and neofetch; anything else runs as Luau in the executor, with the game's API and the executor's functions. Use it only when no other tool can do what the user asked, and keep the code short and readable. Returns what it printed (it waits up to 15 seconds).","input_schema":{"type":"object","properties":{"code":{"type":"string","description":"A Terminal command, or Luau (it can span lines)."},"reason":{"type":"string","description":"Shown in the prompt after \"to\": what running it does for the user, like \"count the parts in the game\"."}},"required":["code","reason"]}},
@@ -21780,6 +22849,7 @@ In "notes", say in one or two short sentences what you changed.]]
 				change_setting = "Changing a setting…", system_action = "Waiting for you…", copy_to_clipboard = "Copying…",
 				youtube = "Opening YouTube…", start_timer = "Setting a timer…",
 				get_batteries = "Checking batteries…", youtube_download = "Downloading from YouTube…", run_terminal = "Waiting for you…",
+				weather = "Checking the weather…",
 				lyric_studio = function(input)
 					local action = type(input) == "table" and input.action
 					return if action == "clean_up" then "Cleaning up the lyrics…"
@@ -21801,7 +22871,7 @@ In "notes", say in one or two short sentences what you changed.]]
 						.. macGameName() .. "\". The user opened you from Spotlight's Ask. It's " .. now .. ". The user is "
 						.. player.DisplayName .. " (@" .. player.Name .. ").",
 					"",
-					if useTools then "You can see and use this macOS with your tools: open apps (Finder, Notes, Chat, Terminal, Music, Lyric Studio, YouTube, Timer, System Settings), play YouTube videos, Shorts and live streams, download YouTube videos to the user's PC (they show in the YouTube app's Downloads), check the battery of the PC and of its wireless devices (headphones, mice, keyboards), set timers, arrange windows, list, search, read, write and open files in the executor's workspace folder (what Finder shows), play music, work on songs' lyrics and covers in Lyric Studio, change settings (including hiding Roblox's own buttons and Music's style), add and remove widgets, read the game's chat and copy text. When the user asks you to do something on the computer, do it with the tools, then say briefly what you did. For questions you can answer yourself, just answer."
+					if useTools then "You can see and use this macOS with your tools: open apps (Finder, Notes, Chat, Terminal, Music, Lyric Studio, YouTube, Timer, System Settings), play YouTube videos, Shorts and live streams, download YouTube videos to the user's PC (they show in the YouTube app's Downloads), check the battery of the PC and of its wireless devices (headphones, mice, keyboards), check the weather anywhere (and where the user is, if they've allowed it), set timers, arrange windows, list, search, read, write and open files in the executor's workspace folder (what Finder shows), play music, work on songs' lyrics and covers in Lyric Studio, change settings (including hiding Roblox's own buttons and Music's style), add and remove widgets, read the game's chat and copy text. When the user asks you to do something on the computer, do it with the tools, then say briefly what you did. For questions you can answer yourself, just answer."
 						.. "\n\nTerminal: run_terminal runs a command or Luau in the Terminal app, but each time the user first sees a permission prompt with the exact code and can say no. Use it only when none of your other tools can do what they asked, keep the code short and easy to read, and give a plain reason. If they don't allow it, don't try again in another way unless they ask."
 						.. "\n\nLyric Studio: when the user asks you to fix or clean up a song's lyrics (or says the lines look wrong), use lyric_studio: status shows the open song's lines, clean_up fixes them, and the result saves itself (Lyric Studio autosaves; the user can press Undo Clean Up or Revert if they don't like it). Lines that run two sung phrases together, split a phrase in the middle, or have misheard words need a clean up; Auto-Sync's lines (straight from Whisper) always do. For covers, find_covers lets the user pick one (it waits for them); when they name the picture they want (a YouTube video's thumbnail, say), set_cover saves it straight away. Songs that aren't on an album (from YouTube or Roblox, say) need source web. publish uploads to the public GitHub repo for everyone, so only use it when the user asks to publish or upload; they confirm in Lyric Studio's Upload panel. auto_sync makes a song's lyrics after the user allows it in a prompt (it uses their Groq account), add_sound adds a Roblox sound to Music by its id, and undo_clean_up or revert put lyrics back."
 						.. "\n\nAlso: widgets adds or removes the desktop's Clock and Batteries widgets; file_action makes folders and moves, renames, duplicates or trashes files (Empty Trash asks the user); chat reads the game's chat, and sends a message only after the user allows it in a prompt that shows the exact text."
@@ -22191,6 +23261,10 @@ In "notes", say in one or two short sentences what you changed.]]
 						closeSpotlight()
 						finish("lock")
 						return "The screen is locked.", "Locked the screen"
+					elseif action == "mission_control" then
+						closeSpotlight()
+						task.delay(0.15, missionControl.toggle, true)
+						return "Mission Control is showing every open window; the user clicks one to bring it forward.", "Showed Mission Control"
 					end
 					local confirmations = {sleep = confirmSleep, restart = confirmRestart, shut_down = confirmShutDown}
 					local labels = {sleep = "Sleep", restart = "Restart", shut_down = "Shut Down"}
@@ -22399,6 +23473,39 @@ In "notes", say in one or two short sentences what you changed.]]
 						return "Sent it " .. where .. ".", if whisper then "Whispered to " .. channel.name else "Sent a message in chat"
 					end
 					error("Unknown chat action: " .. tostring(input.action), 0)
+				elseif name == "weather" then
+					local query = tostring(input.place or ""):match("^%s*(.-)%s*$")
+					local place, problem = nil, nil
+					if query == "" then
+						-- (where the user is: only if they've allowed it in Weather's prompt)
+						local choice = macWeather.locationChoice()
+						if choice ~= "allowed" then
+							if input.open == true then
+								openApp("weather")
+							end
+							error(if choice == "denied" then "The user hasn't let Weather use their location, so ask which city they mean."
+								else "Weather hasn't been allowed to use the user's location yet: it asks when the Weather app opens (open it), or the user can name a city.", 0)
+						end
+						place, problem = macWeather.locate()
+					else
+						local found = nil
+						found, problem = macWeather.search(query)
+						place = found and found[1]
+						if found and not place then
+							problem = "No place called “" .. query .. "” was found."
+						end
+					end
+					if not place then
+						error(problem, 0)
+					end
+					local data, why = macWeather.forecast(place)
+					if not data then
+						error(why, 0)
+					end
+					if input.open == true then
+						openApp("weather", if query ~= "" then {query = query} else nil)
+					end
+					return macWeather.summary(place, data), "Checked the weather" .. (if query ~= "" then " in " .. place.name else " here")
 				elseif name == "get_batteries" then
 					local battery = macHelper.battery()
 					local pc = if battery == nil then "unknown (the PC helper isn't running)"
@@ -23109,6 +24216,8 @@ In "notes", say in one or two short sentences what you changed.]]
 			return currentAlert
 		end,
 		showAlert = showAlert,
+		missionControl = missionControl,
+		weather = macWeather,
 		spotlight = {
 			open = function()
 				openSpotlight()

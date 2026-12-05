@@ -32,7 +32,8 @@ screen with Liquid Glass, then a desktop:
   bottom row. Claude can search the web and use the desktop: open apps,
   arrange windows, read, write and open files in the workspace, make folders
   and move, rename, duplicate or trash files (Empty Trash still asks you),
-  play music and switch Music's style, check the battery of your PC and your
+  play music and switch Music's style, look up the weather anywhere (or where
+  you are, if Weather may use your location), check the battery of your PC and your
   wireless devices (headphones, mice, keyboards), download YouTube videos into
   the YouTube app's Downloads, add or remove widgets, read the game's chat,
   and change settings, including **Hide Roblox's buttons**, Listening Images
@@ -76,6 +77,12 @@ screen with Liquid Glass, then a desktop:
 - windows you can drag, stretch by their edges and corners, zoom, minimize to
   the Dock and close; their red, yellow and green buttons stretch like jelly
   when you pull on them
+- Mission Control: **F3** or **Ctrl+Up** (or "Mission Control" in Spotlight,
+  or asking Ask) shows every open window at once, shrunk and spread out over
+  the dimmed desktop, each with its app's icon and name under it (its title
+  when you point at it). Minimized windows show too, shaded. Click one to
+  bring it to the front (a minimized one comes back from the Dock); click
+  anywhere else, or press Esc or F3 again, to go back
 - Finder (browses the executor's workspace folder), Notes, Chat, Terminal
   (shell commands plus Luau), Music, YouTube, Safari, Timer, System Settings
   and Preview
@@ -149,6 +156,16 @@ screen with Liquid Glass, then a desktop:
     background made from the cover whose glow and grain follow the music
 - Timer: a countdown with a ring that empties as it runs (it chimes and shows
   a banner when it's done) and a stopwatch with laps. Ask can start timers
+- Weather: search for any city and keep it in the sidebar, or let it use your
+  location (it asks first, like macOS: *"Weather" would like to use your
+  current location.*; it then works out your town from your internet address
+  through ipwho.is, and never asks again once you've said Don't Allow, though
+  **Use My Location** asks again). Each place shows its temperature, sky and
+  today's high and low over a sky that follows the weather and the time of
+  day, then the next 24 hours, 10 days with their range bars and chance of
+  rain, and tiles for feels-like, UV, wind, humidity, rain, visibility,
+  pressure, sunrise and sunset and air quality. °C or °F (it guesses from your
+  country until you pick). Forecasts come from Open-Meteo, which needs no key
 - YouTube: search, Home, Shorts, Live and Downloads tabs, and real playback
   of videos (seek, pause, up to 1024×576), Shorts (upright, with next and
   previous) and live streams, with sound. Download saves a video on your PC
@@ -590,3 +607,7 @@ because the glass is rendered against the built-in wallpaper.
 - Clock font: [Inter](https://github.com/rsms/inter) by The Inter Project
   Authors, SIL Open Font License 1.1 (see `assets/fonts/OFL.txt`).
 - Icons: [Lucide](https://lucide.dev) (ISC license), via their Roblox uploads.
+- Weather data: [Open-Meteo](https://open-meteo.com) (CC BY 4.0), its
+  forecast, geocoding and air-quality APIs; place names from GeoNames through
+  Open-Meteo. Your rough location (only if you allow it): ipwho.is, with
+  ipapi.co as a fallback.
