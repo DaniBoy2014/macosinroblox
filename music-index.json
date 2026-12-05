@@ -1,7 +1,7 @@
 {
  "about": "Made by .github/scripts/music_index.py after every change to music/. Don't edit it by hand.",
- "version": "8bec51d7ac20d803985be97ca633e91f69685c68",
- "commit": "c5de237c85ab55640bbf7b70dfc25d831ac9fd2f",
+ "version": "a88295550ba9925c7adb6057858c3cdfde4cbcf7",
+ "commit": "5e279025e72ba80339271d0bc4c535a917185e3b",
  "files": [
   {
    "path": "dance/Carl Dance.lyrics.json",
@@ -137,6 +137,26 @@
    "path": "donutsmp/TEAM FLOODERS 🌊.mp3",
    "sha": "aebd95df0cb0ca52ad5b1d29c6baef3a4786f2cc",
    "size": 6075885
+  },
+  {
+   "path": "electronic/info.json",
+   "sha": "14504564a06c1186fcef202953ce142169b77cae",
+   "size": 293
+  },
+  {
+   "path": "electronic/Parry Gripp - Last Train to Awesome Town cover-12cb34.png",
+   "sha": "f9e4c41e7af1685db0caa43655f566bfc2c2d471",
+   "size": 787072
+  },
+  {
+   "path": "electronic/Parry Gripp - Last Train to Awesome Town.lyrics.json",
+   "sha": "ede6307c9e4c1f44485b20a7ffb4d13cec2a6296",
+   "size": 4303
+  },
+  {
+   "path": "electronic/Parry Gripp - Last Train to Awesome Town.sound",
+   "sha": "04495106a43d4b683bb24773cec4f14aa21e1f2a",
+   "size": 24
   },
   {
    "path": "fun/I'm A Gummy Bear cover-513ee8.png",
